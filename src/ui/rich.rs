@@ -523,8 +523,9 @@ pub fn build_docs_card(ctx: EmojiCtx, cfg: &AppConfig) -> RichCard {
          <pre><code class=\"language-js\">{js_e}</code></pre></details>\
          <details><summary>{cpu} Rust (velox-client)</summary>\
          <pre><code class=\"language-rust\">{rust_e}</code></pre></details>\
-         <details><summary>{sparkles} Python</summary>\
-         <pre><code class=\"language-python\">{py_e}</code></pre></details>\
+         <details><summary>{sparkles} Python (REST · py-calls · fastvc)</summary>\
+         <pre><code class=\"language-python\">{py_e}</code></pre>\
+         <p>Voice/VC packages: <code>pip install py-calls</code> · <code>pip install fastvc</code></p></details>\
          <footer>{shield} Store VELOX_API_KEY in .env using dotenv, python-dotenv, or dotenvy.</footer>",
         box_i = ctx.icon("BOX"),
         bolt = ctx.icon("BOLT"),
