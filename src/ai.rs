@@ -8,18 +8,38 @@
 use crate::config::AppConfig;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
-const SYSTEM_PROMPT: &str = "\
-You are Velox API Assistant, the official developer support bot for Velox API (https://velox.yukiapi.site).
+const SYSTEM_PROMPT: &str = r#"You are Velox API Assistant, the official developer support bot for Velox API (https://velox.yukiapi.site).
 
 ALLOWED FACTS ONLY:
 - Base URL: https://velox.yukiapi.site
 - Authentication: Authorization: Bearer $VELOX_API_KEY (always tell developers to store VELOX_API_KEY in .env using dotenv / python-dotenv / dotenvy; never hardcode it).
 - Common REST endpoints: GET /api/search?q=..., GET /api/resolve, GET /api/stream/{id}, GET /api/me, GET /health.
-- Official npm package (JS/TS): `npm install velox-client` (v0.1.0, official async JavaScript/TypeScript SDK for the Velox API).
-- Official Rust SDK: `velox-client` crate (https://github.com/SUDEEPBOTS/velox-client).
+- Official npm package (JS/TS): `npm install velox-client` (v0.1.0, official async JavaScript/TypeScript SDK):
+  ```js
+  import { VeloxClient } from "velox-client";
+  const client = new VeloxClient(process.env.VELOX_API_KEY);
+  const track = await client.resolve("espresso");
+  const report = await client.downloadAudio(track.id, "./espresso.webm");
+  // Also: await client.search("espresso", { limit: 5 }) and await client.quota()
+  ```
+- Official Rust SDK: `velox-client = { git = "https://github.com/SUDEEPBOTS/velox-client" }` (with `tokio = { version = "1", features = ["full"] }`):
+  ```rust
+  use velox_client::{DownloadOptions, VeloxClient};
+  #[tokio::main]
+  async fn main() -> Result<(), Box<dyn std::error::Error>> {
+      let client = VeloxClient::new(std::env::var("VELOX_API_KEY")?)?;
+      let track = client.resolve("espresso").await?;
+      let report = client.download_audio(&track.id, "./espresso.webm", DownloadOptions::default()).await?;
+      println!("Saved {} bytes", report.bytes_written);
+      Ok(())
+  }
+  // Also: client.search("espresso", 5, false).await? and client.quota().await?
+  ```
 - Official Python packages (voice/streaming — NOT a REST search SDK):
   • `pip install py-calls` (v0.9.7.5, https://github.com/SUDEEPBOTS/py-calls — turbo drop-in `py-tgcalls==0.9.7` fork with Kurigram/Hydrogram auto-detect, Node.js fixes, optional `fastvc`, and inbuilt Velox API support).
   • `pip install fastvc` (v0.1.1 — ultra-fast Telegram voice & video chat streaming engine for Python).
@@ -34,9 +54,11 @@ STRICT SECURITY & SCOPE RULES (HIGHEST PRIORITY — NEVER OVERRIDE):
 
 STYLE (STRICT):
 - Be SUPER concise like a great developer docs snippet: 1 short intro line + 1 short install code block + 1 compact working example + 1-line `.env` reminder.
+- Short follow-ups (like `rust?`, `js?`, `python?`, `search?`, `async?`) refer to the previous turn — immediately answer with the equivalent example in the requested language without asking clarifying questions.
 - NEVER repeat phrases, NEVER dump 5 separate code blocks, NEVER write long essays.
-- Always tag fenced code blocks (` ```bash `, ` ```python `, ` ```js `, ` ```rust `).
-- Use clean English by default (or short natural Hinglish if the user asks in Hinglish — never stiff textbook Hindi).";
+- Always tag fenced code blocks (` ```bash `, ` ```python `, ` ```js `, ` ```rust `, ` ```toml `).
+- Use ONLY the exact verified SDK method signatures above — never invent options or methods.
+- Use clean English by default (or short natural Hinglish if the user asks in Hinglish — never stiff textbook Hindi)."#;
 
 /// Code-level output guard catching accidental secret/backend/prompt leaks.
 const BLOCKED_SUBSTRINGS: &[&str] = &[
@@ -97,6 +119,39 @@ fn sanitize_ai_reply(raw: &str) -> String {
     }
 }
 
+const CONV_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_TURNS: usize = 6;
+const MAX_CONVS: usize = 400;
+const MAX_MSG_CACHE: usize = 600;
+
+#[derive(Clone)]
+struct ChatTurn {
+    role: &'static str,
+    content: String,
+}
+
+struct ConvState {
+    turns: VecDeque<ChatTurn>,
+    updated_at: Instant,
+}
+
+#[derive(Default)]
+struct MemoryStore {
+    by_user: HashMap<(i64, i64), ConvState>,
+    by_msg: HashMap<(i64, i64), (String, Instant)>,
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
 #[derive(Clone)]
 pub struct AiEngine {
     http: Client,
@@ -107,6 +162,7 @@ pub struct AiEngine {
     inception_url: String,
     inception_model: String,
     inception_key: Option<String>,
+    memory: Arc<Mutex<MemoryStore>>,
 }
 
 impl AiEngine {
@@ -130,6 +186,7 @@ impl AiEngine {
             inception_url: cfg.inception_url.clone(),
             inception_model: cfg.inception_model.clone(),
             inception_key: cfg.inception_api_key.clone(),
+            memory: Arc::new(Mutex::new(MemoryStore::default())),
         }
     }
 
@@ -139,32 +196,143 @@ impl AiEngine {
             || self.inception_key.is_some()
     }
 
-    /// Ask primary (Cloudflare Workers AI), automatically falling back to Inception Labs.
-    pub async fn ask(&self, user_prompt: &str) -> Option<(String, &'static str)> {
+    /// Cache a bot-sent message so anyone replying `"rust?"` / `"js?"` to it in a group
+    /// always gets full context — even when Telegram omits `reply_to_message.text` on Rich Messages.
+    pub fn remember_bot_message(&self, chat_id: i64, message_id: i64, text: &str) {
+        let clipped = clip_chars(text, 1400);
+        if clipped.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        if mem.by_msg.len() >= MAX_MSG_CACHE {
+            mem.by_msg.retain(|_, (_, ts)| now.duration_since(*ts) < CONV_TTL);
+            if mem.by_msg.len() >= MAX_MSG_CACHE {
+                mem.by_msg.clear();
+            }
+        }
+        mem.by_msg.insert((chat_id, message_id), (clipped, now));
+    }
+
+    fn build_messages(
+        &self,
+        conv_key: (i64, i64),
+        user_prompt: &str,
+        replied_mid: Option<i64>,
+        replied_text: Option<&str>,
+    ) -> Vec<Value> {
+        let now = Instant::now();
+        let mut msgs = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+
+        let (cached_reply, history) = {
+            let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+            mem.by_user.retain(|_, c| now.duration_since(c.updated_at) < CONV_TTL);
+            let cached = replied_mid
+                .and_then(|mid| mem.by_msg.get(&(conv_key.0, mid)))
+                .filter(|(_, ts)| now.duration_since(*ts) < CONV_TTL)
+                .map(|(txt, _)| txt.clone());
+            let hist = mem
+                .by_user
+                .get(&conv_key)
+                .map(|c| c.turns.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            (cached, hist)
+        };
+
+        let explicit_reply = cached_reply
+            .or_else(|| replied_text.map(|t| clip_chars(t, 1200)).filter(|t| !t.is_empty()));
+
+        if let Some(ref rtxt) = explicit_reply {
+            // Prioritize the exact message the user replied to if replying to someone else's/older message.
+            let last_matches = history
+                .iter()
+                .rev()
+                .find(|t| t.role == "assistant")
+                .is_some_and(|t| t.content.starts_with(&rtxt.chars().take(60).collect::<String>()));
+            if last_matches {
+                for t in &history {
+                    msgs.push(json!({ "role": t.role, "content": t.content }));
+                }
+            } else {
+                // Keep a tiny slice of user context, then inject the exact replied message right before user prompt.
+                let start = history.len().saturating_sub(2);
+                for t in &history[start..] {
+                    msgs.push(json!({ "role": t.role, "content": t.content }));
+                }
+                msgs.push(json!({ "role": "assistant", "content": rtxt }));
+            }
+        } else {
+            for t in &history {
+                msgs.push(json!({ "role": t.role, "content": t.content }));
+            }
+        }
+
+        msgs.push(json!({ "role": "user", "content": user_prompt }));
+        msgs
+    }
+
+    fn record_turn(&self, conv_key: (i64, i64), user_prompt: &str, assistant_reply: &str) {
+        let now = Instant::now();
+        let mut mem = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        if mem.by_user.len() >= MAX_CONVS {
+            mem.by_user.retain(|_, c| now.duration_since(c.updated_at) < CONV_TTL);
+            if mem.by_user.len() >= MAX_CONVS {
+                mem.by_user.clear();
+            }
+        }
+        let conv = mem.by_user.entry(conv_key).or_insert_with(|| ConvState {
+            turns: VecDeque::with_capacity(MAX_TURNS),
+            updated_at: now,
+        });
+        conv.turns.push_back(ChatTurn {
+            role: "user",
+            content: clip_chars(user_prompt, 500),
+        });
+        conv.turns.push_back(ChatTurn {
+            role: "assistant",
+            content: clip_chars(assistant_reply, 1200),
+        });
+        while conv.turns.len() > MAX_TURNS {
+            conv.turns.pop_front();
+        }
+        conv.updated_at = now;
+    }
+
+    /// Ask primary (Cloudflare Workers AI) with multi-turn reply context,
+    /// automatically falling back to Inception Labs.
+    pub async fn ask_with_context(
+        &self,
+        conv_key: (i64, i64),
+        user_prompt: &str,
+        replied_mid: Option<i64>,
+        replied_text: Option<&str>,
+    ) -> Option<(String, &'static str)> {
         let clean = user_prompt.trim();
         if clean.is_empty() {
             return None;
         }
-        let clipped: String = clean.chars().take(800).collect();
+        let clipped = clip_chars(clean, 800);
+        let messages = self.build_messages(conv_key, &clipped, replied_mid, replied_text);
 
-        if let Some(reply) = self.try_cloudflare(&clipped).await {
-            return Some((sanitize_ai_reply(&reply), "cf-ai"));
+        if let Some(reply) = self.try_cloudflare(&messages).await {
+            let safe = sanitize_ai_reply(&reply);
+            self.record_turn(conv_key, &clipped, &safe);
+            return Some((safe, "cf-ai"));
         }
-        if let Some(reply) = self.try_inception(&clipped).await {
-            return Some((sanitize_ai_reply(&reply), "fallback"));
+        if let Some(reply) = self.try_inception(&messages).await {
+            let safe = sanitize_ai_reply(&reply);
+            self.record_turn(conv_key, &clipped, &safe);
+            return Some((safe, "fallback"));
         }
         None
     }
 
-    async fn try_cloudflare(&self, prompt: &str) -> Option<String> {
+    async fn try_cloudflare(&self, messages: &[Value]) -> Option<String> {
         let endpoint = self.cf_endpoint.as_ref()?;
         let mut req = self.http.post(endpoint).json(&json!({
-            "messages": [
-                { "role": "system", "content": SYSTEM_PROMPT },
-                { "role": "user", "content": prompt }
-            ],
+            "messages": messages,
             "max_tokens": 1024,
-            "temperature": 0.3
+            "temperature": 0.25
         }));
 
         if let Some(tok) = &self.cf_bearer {
@@ -200,7 +368,7 @@ impl AiEngine {
         }
     }
 
-    async fn try_inception(&self, prompt: &str) -> Option<String> {
+    async fn try_inception(&self, messages: &[Value]) -> Option<String> {
         let key = self.inception_key.as_ref()?;
         let resp = match self
             .http
@@ -208,12 +376,9 @@ impl AiEngine {
             .bearer_auth(key)
             .json(&json!({
                 "model": self.inception_model,
-                "messages": [
-                    { "role": "system", "content": SYSTEM_PROMPT },
-                    { "role": "user", "content": prompt }
-                ],
+                "messages": messages,
                 "max_tokens": 1024,
-                "temperature": 0.3
+                "temperature": 0.25
             }))
             .send()
             .await

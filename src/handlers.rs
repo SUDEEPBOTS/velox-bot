@@ -95,13 +95,12 @@ fn is_shortcut_or_greeting(q: &str) -> bool {
         || matches!(
             low.as_str(),
             "hi" | "hello" | "hey" | "hii" | "helo" | "start" | "home" | "key" | "api key"
+                | "doc" | "docs" | "api doc" | "api docs"
+                | "plan" | "plans" | "price" | "pricing"
+                | "status" | "ping"
         )
-        || low.contains("doc")
-        || low.contains("plan")
-        || low.contains("price")
+        || low.contains("documentation")
         || low.contains("pricing")
-        || low.contains("status")
-        || low.contains("ping")
 }
 
 /// Handle Telegram Bot API 10.1+ Ghost Mode (`guest_message`) from any chat without being a member.
@@ -125,6 +124,13 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
     info!("GUEST user={:?} q={:?}", msg.from.as_ref().map(|u| u.id), query);
 
     if !is_shortcut_or_greeting(&query) && state.ai.enabled() {
+        let replied_mid = msg.reply_to_message.as_ref().map(|r| r.message_id);
+        let replied_text = msg
+            .reply_to_message
+            .as_ref()
+            .and_then(|r| r.text.clone());
+        let conv_key = (msg.chat.id, uid);
+
         let thinking = build_thinking_card(ctx, 0);
         let maybe_imid = state
             .bot
@@ -132,7 +138,9 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
             .await;
 
         let t0 = std::time::Instant::now();
-        let ai_fut = state.ai.ask(&query);
+        let ai_fut = state
+            .ai
+            .ask_with_context(conv_key, &query, replied_mid, replied_text.as_deref());
         tokio::pin!(ai_fut);
 
         let result = if let Some(ref imid) = maybe_imid {
@@ -225,13 +233,24 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
                 .or_else(|| if replied_to_bot { Some(text.trim().to_string()) } else { None });
             if let Some(q) = mention_q {
                 if !is_shortcut_or_greeting(&q) && state.ai.enabled() {
+                    let replied_mid = reply_to_message.as_ref().map(|r| r.message_id);
+                    let replied_text = reply_to_message
+                        .as_ref()
+                        .and_then(|r| r.text.clone());
+                    let conv_key = (chat_id, from.id);
+
                     let thinking = build_thinking_card(ctx, 0);
                     let maybe_mid = state
                         .bot
                         .send_card_get_id(chat_id, Some(msg.message_id), &thinking)
                         .await;
                     let t0 = std::time::Instant::now();
-                    let ai_fut = state.ai.ask(&q);
+                    let ai_fut = state.ai.ask_with_context(
+                        conv_key,
+                        &q,
+                        replied_mid,
+                        replied_text.as_deref(),
+                    );
                     tokio::pin!(ai_fut);
 
                     let result = if let Some(mid) = maybe_mid {
@@ -254,9 +273,10 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
                         info!("GROUP AI replied via {provider} ({}ms)", t0.elapsed().as_millis());
                         let card = build_ai_reply_card(ctx, &state.cfg, &q, &answer);
                         if let Some(mid) = maybe_mid {
+                            state.ai.remember_bot_message(chat_id, mid, &answer);
                             state.bot.edit_card(chat_id, mid, &card).await;
-                        } else {
-                            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                        } else if let Some(sent_mid) = state.bot.send_card_get_id(chat_id, Some(msg.message_id), &card).await {
+                            state.ai.remember_bot_message(chat_id, sent_mid, &answer);
                         }
                         return;
                     }

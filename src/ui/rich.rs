@@ -1060,7 +1060,7 @@ pub fn build_ai_reply_card(
         body_rich
     };
     let rich_html = format!(
-        "<h3>{ic1} {name} {ic2}</h3>{body_wrapped}",
+        "<p>{ic1} <b>{name}</b> {ic2}</p>{body_wrapped}",
         ic1 = ctx.icon(e1),
         ic2 = ctx.icon(e2),
         name = escape_html(&cfg.bot_name),
