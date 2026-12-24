@@ -1,0 +1,479 @@
+//! Telegram Bot API 10.1 client with native `sendRichMessage`, `editMessageText`
+//! (`rich_message`), colored inline buttons, `copy_text`, and automatic graceful fallback
+//! to standard HTML + plain Unicode emojis if a client or bot account rejects rich tags.
+
+use crate::ui::emoji::EmojiCtx;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tracing::warn;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtnStyle {
+    Primary,
+    Success,
+    Danger,
+}
+
+impl BtnStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Success => "success",
+            Self::Danger => "danger",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RichButton {
+    pub text: String,
+    pub callback_data: Option<String>,
+    pub url: Option<String>,
+    pub copy_text: Option<String>,
+    pub style: Option<BtnStyle>,
+    pub icon_custom_emoji_id: Option<String>,
+}
+
+impl RichButton {
+    pub fn cb(
+        ctx: EmojiCtx,
+        emoji_key: Option<&str>,
+        label: impl Into<String>,
+        data: impl Into<String>,
+        style: Option<BtnStyle>,
+    ) -> Self {
+        let icon_id = emoji_key.and_then(|k| ctx.button_id(k)).map(str::to_string);
+        Self {
+            text: label.into(),
+            callback_data: Some(data.into()),
+            url: None,
+            copy_text: None,
+            style,
+            icon_custom_emoji_id: icon_id,
+        }
+    }
+
+    pub fn url(
+        ctx: EmojiCtx,
+        emoji_key: Option<&str>,
+        label: impl Into<String>,
+        href: impl Into<String>,
+        style: Option<BtnStyle>,
+    ) -> Self {
+        let icon_id = emoji_key.and_then(|k| ctx.button_id(k)).map(str::to_string);
+        Self {
+            text: label.into(),
+            callback_data: None,
+            url: Some(href.into()),
+            copy_text: None,
+            style,
+            icon_custom_emoji_id: icon_id,
+        }
+    }
+
+    pub fn copy(
+        ctx: EmojiCtx,
+        emoji_key: Option<&str>,
+        label: impl Into<String>,
+        secret: impl Into<String>,
+        style: Option<BtnStyle>,
+    ) -> Self {
+        let icon_id = emoji_key.and_then(|k| ctx.button_id(k)).map(str::to_string);
+        Self {
+            text: label.into(),
+            callback_data: None,
+            url: None,
+            copy_text: Some(secret.into()),
+            style,
+            icon_custom_emoji_id: icon_id,
+        }
+    }
+
+    fn to_json(&self, include_icon: bool) -> Value {
+        let mut obj = json!({ "text": self.text });
+        let map = obj.as_object_mut().unwrap();
+        if let Some(cb) = &self.callback_data {
+            map.insert("callback_data".into(), Value::String(cb.clone()));
+        }
+        if let Some(u) = &self.url {
+            map.insert("url".into(), Value::String(u.clone()));
+        }
+        if let Some(cp) = &self.copy_text {
+            map.insert("copy_text".into(), json!({ "text": cp }));
+        }
+        if let Some(st) = &self.style {
+            map.insert("style".into(), Value::String(st.as_str().to_string()));
+        }
+        if include_icon {
+            if let Some(id) = &self.icon_custom_emoji_id {
+                map.insert("icon_custom_emoji_id".into(), Value::String(id.clone()));
+            }
+        }
+        obj
+    }
+}
+
+pub type Keyboard = Vec<Vec<RichButton>>;
+
+#[derive(Debug, Clone)]
+pub struct RichCard {
+    /// Bot API 10.1 Rich Message HTML (`<table>`, `<details>`, `<input type="checkbox">`,
+    /// `<tg-button-row>`, `<mark>`, `<pre><code>`, `<tg-emoji>`, etc.).
+    pub rich_html: String,
+    /// Clean fallback HTML for standard `sendMessage` if `sendRichMessage` is unavailable.
+    pub fallback_html: String,
+    pub buttons: Keyboard,
+    pub premium_used: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgUser {
+    pub id: i64,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub is_premium: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgChat {
+    pub id: i64,
+    #[serde(default)]
+    pub r#type: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgMessage {
+    pub message_id: i64,
+    pub chat: TgChat,
+    pub from: Option<TgUser>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgCallbackQuery {
+    pub id: String,
+    pub from: TgUser,
+    pub message: Option<TgMessage>,
+    #[serde(default)]
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgUpdate {
+    pub update_id: i64,
+    pub message: Option<TgMessage>,
+    pub callback_query: Option<TgCallbackQuery>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgChatMember {
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BotCommandSpec {
+    pub command: &'static str,
+    pub description: &'static str,
+}
+
+#[derive(Clone)]
+pub struct BotApi {
+    http: Client,
+    base_url: String,
+}
+
+impl BotApi {
+    pub fn new(token: &str) -> Self {
+        Self {
+            http: Client::builder()
+                .timeout(Duration::from_secs(40))
+                .tcp_nodelay(true)
+                .build()
+                .expect("reqwest bot client"),
+            base_url: format!("https://api.telegram.org/bot{}", token.trim()),
+        }
+    }
+
+    async fn call_raw(&self, method: &str, payload: &Value) -> (bool, Value, String) {
+        let url = format!("{}/{method}", self.base_url);
+        let resp = match self.http.post(&url).json(payload).send().await {
+            Ok(r) => r,
+            Err(e) => return (false, Value::Null, e.to_string()),
+        };
+        let body: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => return (false, Value::Null, e.to_string()),
+        };
+        let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let desc = body
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let result = body.get("result").cloned().unwrap_or(Value::Null);
+        (ok, result, desc)
+    }
+
+    pub async fn get_me(&self) -> anyhow::Result<TgUser> {
+        let (ok, res, desc) = self.call_raw("getMe", &json!({})).await;
+        if !ok {
+            return Err(anyhow::anyhow!("getMe failed: {desc}"));
+        }
+        Ok(serde_json::from_value(res)?)
+    }
+
+    pub async fn set_my_commands(&self, commands: &[BotCommandSpec]) -> anyhow::Result<()> {
+        let (ok, _, desc) = self
+            .call_raw("setMyCommands", &json!({ "commands": commands }))
+            .await;
+        if !ok {
+            warn!("setMyCommands failed: {desc}");
+        }
+        Ok(())
+    }
+
+    pub async fn get_updates(&self, offset: i64, timeout: u64) -> anyhow::Result<Vec<TgUpdate>> {
+        let (ok, res, desc) = self
+            .call_raw(
+                "getUpdates",
+                &json!({
+                    "offset": offset,
+                    "timeout": timeout,
+                    "allowed_updates": ["message", "callback_query"]
+                }),
+            )
+            .await;
+        if !ok {
+            return Err(anyhow::anyhow!("getUpdates failed: {desc}"));
+        }
+        Ok(serde_json::from_value(res)?)
+    }
+
+    pub async fn is_channel_member(&self, channel: &str, user_id: i64) -> bool {
+        if channel.trim().is_empty() {
+            return true;
+        }
+        let (ok, res, desc) = self
+            .call_raw(
+                "getChatMember",
+                &json!({
+                    "chat_id": channel.trim(),
+                    "user_id": user_id,
+                }),
+            )
+            .await;
+        if !ok {
+            warn!("getChatMember({channel}, {user_id}) warning: {desc}");
+            return false;
+        }
+        let member: TgChatMember = match serde_json::from_value(res) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        matches!(
+            member.status.as_str(),
+            "creator" | "administrator" | "member" | "restricted"
+        )
+    }
+
+    pub async fn answer_callback(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+        show_alert: bool,
+    ) {
+        let mut payload = json!({
+            "callback_query_id": callback_query_id,
+            "show_alert": show_alert,
+        });
+        if let Some(t) = text {
+            payload["text"] = Value::String(t.to_string());
+        }
+        let _ = self.call_raw("answerCallbackQuery", &payload).await;
+    }
+
+    pub async fn send_card(&self, chat_id: i64, reply_to: Option<i64>, card: &RichCard) {
+        // 1. Try Bot API 10.1 sendRichMessage with premium emojis & button icons
+        if self
+            .try_send_rich(chat_id, reply_to, &card.rich_html, &card.buttons, card.premium_used)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // 2. Retry sendRichMessage with stripped <tg-emoji> / icon_custom_emoji_id
+        if card.premium_used {
+            let stripped = strip_tg_emoji_tags(&card.rich_html);
+            if self
+                .try_send_rich(chat_id, reply_to, &stripped, &card.buttons, false)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // 3. Final graceful fallback to standard sendMessage HTML
+        let fb = strip_tg_emoji_tags(&card.fallback_html);
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": fb,
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if let Some(mid) = reply_to {
+            payload["reply_parameters"] = json!({ "message_id": mid });
+        }
+        if !card.buttons.is_empty() {
+            payload["reply_markup"] = encode_keyboard(&card.buttons, false);
+        }
+        let (ok, _, desc) = self.call_raw("sendMessage", &payload).await;
+        if !ok {
+            warn!("sendMessage fallback failed: {desc}");
+        }
+    }
+
+    pub async fn edit_card(&self, chat_id: i64, message_id: i64, card: &RichCard) {
+        // 1. Try Bot API 10.1 editMessageText with rich_message
+        match self
+            .try_edit_rich(chat_id, message_id, &card.rich_html, &card.buttons, card.premium_used)
+            .await
+        {
+            Ok(()) => return,
+            Err(desc) if desc.contains("message is not modified") => return,
+            Err(_) => {}
+        }
+        // 2. Retry editMessageText rich_message without custom emojis
+        if card.premium_used {
+            let stripped = strip_tg_emoji_tags(&card.rich_html);
+            match self
+                .try_edit_rich(chat_id, message_id, &stripped, &card.buttons, false)
+                .await
+            {
+                Ok(()) => return,
+                Err(desc) if desc.contains("message is not modified") => return,
+                Err(_) => {}
+            }
+        }
+        // 3. Fallback standard editMessageText HTML
+        let fb = strip_tg_emoji_tags(&card.fallback_html);
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": fb,
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if !card.buttons.is_empty() {
+            payload["reply_markup"] = encode_keyboard(&card.buttons, false);
+        }
+        let (ok, _, desc) = self.call_raw("editMessageText", &payload).await;
+        if !ok && !desc.contains("message is not modified") {
+            warn!("editMessageText fallback failed: {desc}");
+        }
+    }
+
+    async fn try_send_rich(
+        &self,
+        chat_id: i64,
+        reply_to: Option<i64>,
+        rich_html: &str,
+        buttons: &Keyboard,
+        include_icons: bool,
+    ) -> Result<(), String> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "rich_message": { "html": rich_html },
+        });
+        if let Some(mid) = reply_to {
+            payload["reply_parameters"] = json!({ "message_id": mid });
+        }
+        if !buttons.is_empty() {
+            payload["reply_markup"] = encode_keyboard(buttons, include_icons);
+        }
+        let (ok, _, desc) = self.call_raw("sendRichMessage", &payload).await;
+        if ok {
+            Ok(())
+        } else {
+            warn!("sendRichMessage failed (icons={include_icons}): {desc}");
+            Err(desc)
+        }
+    }
+
+    async fn try_edit_rich(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        rich_html: &str,
+        buttons: &Keyboard,
+        include_icons: bool,
+    ) -> Result<(), String> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": { "html": rich_html },
+        });
+        if !buttons.is_empty() {
+            payload["reply_markup"] = encode_keyboard(buttons, include_icons);
+        }
+        let (ok, _, desc) = self.call_raw("editMessageText", &payload).await;
+        if ok {
+            Ok(())
+        } else {
+            if !desc.contains("message is not modified") {
+                warn!("editMessageText rich_message failed (icons={include_icons}): {desc}");
+            }
+            Err(desc)
+        }
+    }
+}
+
+fn encode_keyboard(rows: &Keyboard, include_icons: bool) -> Value {
+    let encoded: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|row| row.iter().map(|b| b.to_json(include_icons)).collect())
+        .collect();
+    json!({ "inline_keyboard": encoded })
+}
+
+/// Strip `<tg-emoji emoji-id="...">fallback</tg-emoji>` down to `fallback`.
+pub fn strip_tg_emoji_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<tg-emoji") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start..];
+        let Some(gt) = after_open.find('>') else {
+            out.push_str(after_open);
+            return out;
+        };
+        let content = &after_open[gt + 1..];
+        let Some(close) = content.find("</tg-emoji>") else {
+            out.push_str(content);
+            return out;
+        };
+        out.push_str(&content[..close]);
+        rest = &content[close + "</tg-emoji>".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_tg_emoji_leaving_unicode_fallback() {
+        let s = r#"<tg-emoji emoji-id="5085022089103016925">⚡</tg-emoji> <b>Velox</b>"#;
+        assert_eq!(strip_tg_emoji_tags(s), "⚡ <b>Velox</b>");
+    }
+}
