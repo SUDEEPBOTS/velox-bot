@@ -263,11 +263,17 @@ impl BotApi {
         Ok(serde_json::from_value(res)?)
     }
 
-    /// Reply to a Ghost Mode mention (`guest_message`) in ANY group without being a member,
-    /// using Telegram Bot API 10.1+ `answerGuestQuery` + `InputRichMessageContent`.
-    pub async fn answer_guest_query(&self, guest_query_id: &str, title: &str, card: &RichCard) {
+    /// Reply to a Ghost Mode mention (`guest_message`) using `answerGuestQuery`,
+    /// returning `SentGuestMessage.inline_message_id` when available so we can stream
+    /// a `✨ Thinking…` placeholder and then edit it in-place with the final Rich Message.
+    pub async fn answer_guest_query(
+        &self,
+        guest_query_id: &str,
+        title: &str,
+        card: &RichCard,
+    ) -> Option<String> {
         // 1. Try Rich Message with premium emojis
-        if self
+        if let Ok(imid) = self
             .try_answer_guest_rich(
                 guest_query_id,
                 title,
@@ -277,16 +283,16 @@ impl BotApi {
             )
             .await
         {
-            return;
+            return imid;
         }
         // 2. Retry Rich Message stripped of custom emojis
         if card.premium_used {
             let stripped = strip_tg_emoji_tags(&card.rich_html);
-            if self
+            if let Ok(imid) = self
                 .try_answer_guest_rich(guest_query_id, title, &stripped, &card.buttons, false)
                 .await
             {
-                return;
+                return imid;
             }
         }
         // 3. Final HTML message fallback
@@ -304,7 +310,7 @@ impl BotApi {
         if !card.buttons.is_empty() {
             result["reply_markup"] = encode_keyboard(&card.buttons, false);
         }
-        let (ok, _, desc) = self
+        let (ok, res, desc) = self
             .call_raw(
                 "answerGuestQuery",
                 &json!({
@@ -315,7 +321,11 @@ impl BotApi {
             .await;
         if !ok {
             warn!("answerGuestQuery fallback failed: {desc}");
+            return None;
         }
+        res.get("inline_message_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
     }
 
     async fn try_answer_guest_rich(
@@ -325,7 +335,7 @@ impl BotApi {
         rich_html: &str,
         buttons: &Keyboard,
         include_icons: bool,
-    ) -> bool {
+    ) -> Result<Option<String>, String> {
         let mut result = json!({
             "type": "article",
             "id": format!("vgr-{}", chrono::Utc::now().timestamp_millis()),
@@ -337,7 +347,7 @@ impl BotApi {
         if !buttons.is_empty() {
             result["reply_markup"] = encode_keyboard(buttons, include_icons);
         }
-        let (ok, _, desc) = self
+        let (ok, res, desc) = self
             .call_raw(
                 "answerGuestQuery",
                 &json!({
@@ -348,8 +358,12 @@ impl BotApi {
             .await;
         if !ok {
             warn!("answerGuestQuery rich failed (icons={include_icons}): {desc}");
+            return Err(desc);
         }
-        ok
+        Ok(res
+            .get("inline_message_id")
+            .and_then(Value::as_str)
+            .map(str::to_string))
     }
 
     pub async fn is_channel_member(&self, channel: &str, user_id: i64) -> bool {
@@ -423,27 +437,30 @@ impl BotApi {
         let _ = self.call_raw("answerCallbackQuery", &payload).await;
     }
 
-    pub async fn send_card(&self, chat_id: i64, reply_to: Option<i64>, card: &RichCard) -> bool {
-        // 1. Try Bot API 10.1 sendRichMessage with premium emojis & button icons
-        if self
-            .try_send_rich(chat_id, reply_to, &card.rich_html, &card.buttons, card.premium_used)
+    pub async fn send_card_get_id(
+        &self,
+        chat_id: i64,
+        reply_to: Option<i64>,
+        card: &RichCard,
+    ) -> Option<i64> {
+        // 1. Bot API 10.1 sendRichMessage with premium emojis
+        if let Ok(mid) = self
+            .try_send_rich_id(chat_id, reply_to, &card.rich_html, &card.buttons, card.premium_used)
             .await
-            .is_ok()
         {
-            return true;
+            return mid;
         }
-        // 2. Retry sendRichMessage with stripped <tg-emoji> / icon_custom_emoji_id
+        // 2. Retry stripped of custom emojis
         if card.premium_used {
             let stripped = strip_tg_emoji_tags(&card.rich_html);
-            if self
-                .try_send_rich(chat_id, reply_to, &stripped, &card.buttons, false)
+            if let Ok(mid) = self
+                .try_send_rich_id(chat_id, reply_to, &stripped, &card.buttons, false)
                 .await
-                .is_ok()
             {
-                return true;
+                return mid;
             }
         }
-        // 3. Final graceful fallback to standard sendMessage HTML
+        // 3. Fallback standard sendMessage HTML
         let fb = strip_tg_emoji_tags(&card.fallback_html);
         let mut payload = json!({
             "chat_id": chat_id,
@@ -457,11 +474,60 @@ impl BotApi {
         if !card.buttons.is_empty() {
             payload["reply_markup"] = encode_keyboard(&card.buttons, false);
         }
-        let (ok, _, desc) = self.call_raw("sendMessage", &payload).await;
+        let (ok, res, desc) = self.call_raw("sendMessage", &payload).await;
         if !ok {
             warn!("sendMessage fallback failed: {desc}");
+            return None;
         }
-        ok
+        res.get("message_id").and_then(Value::as_i64)
+    }
+
+    pub async fn send_card(&self, chat_id: i64, reply_to: Option<i64>, card: &RichCard) -> bool {
+        self.send_card_get_id(chat_id, reply_to, card).await.is_some()
+    }
+
+    /// Edit an inline / guest message by `inline_message_id` using Bot API 10.1 `rich_message`.
+    pub async fn edit_inline_card(&self, inline_message_id: &str, card: &RichCard) -> bool {
+        let mut payload = json!({
+            "inline_message_id": inline_message_id,
+            "rich_message": { "html": card.rich_html },
+        });
+        if !card.buttons.is_empty() {
+            payload["reply_markup"] = encode_keyboard(&card.buttons, card.premium_used);
+        }
+        let (ok, _, desc) = self.call_raw("editMessageText", &payload).await;
+        if ok || desc.contains("message is not modified") {
+            return true;
+        }
+        if card.premium_used {
+            let stripped = strip_tg_emoji_tags(&card.rich_html);
+            let mut p2 = json!({
+                "inline_message_id": inline_message_id,
+                "rich_message": { "html": stripped },
+            });
+            if !card.buttons.is_empty() {
+                p2["reply_markup"] = encode_keyboard(&card.buttons, false);
+            }
+            let (ok2, _, _) = self.call_raw("editMessageText", &p2).await;
+            if ok2 {
+                return true;
+            }
+        }
+        let fb = strip_tg_emoji_tags(&card.fallback_html);
+        let mut p3 = json!({
+            "inline_message_id": inline_message_id,
+            "text": fb,
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if !card.buttons.is_empty() {
+            p3["reply_markup"] = encode_keyboard(&card.buttons, false);
+        }
+        let (ok3, _, desc3) = self.call_raw("editMessageText", &p3).await;
+        if !ok3 && !desc3.contains("message is not modified") {
+            warn!("edit_inline_card fallback failed: {desc3}");
+        }
+        ok3
     }
 
     pub async fn edit_card(&self, chat_id: i64, message_id: i64, card: &RichCard) {
@@ -504,14 +570,14 @@ impl BotApi {
         }
     }
 
-    async fn try_send_rich(
+    async fn try_send_rich_id(
         &self,
         chat_id: i64,
         reply_to: Option<i64>,
         rich_html: &str,
         buttons: &Keyboard,
         include_icons: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<i64>, String> {
         let mut payload = json!({
             "chat_id": chat_id,
             "rich_message": { "html": rich_html },
@@ -522,9 +588,9 @@ impl BotApi {
         if !buttons.is_empty() {
             payload["reply_markup"] = encode_keyboard(buttons, include_icons);
         }
-        let (ok, _, desc) = self.call_raw("sendRichMessage", &payload).await;
+        let (ok, res, desc) = self.call_raw("sendRichMessage", &payload).await;
         if ok {
-            Ok(())
+            Ok(res.get("message_id").and_then(Value::as_i64))
         } else {
             warn!("sendRichMessage failed (icons={include_icons}): {desc}");
             Err(desc)

@@ -32,7 +32,9 @@ STRICT SECURITY & SCOPE RULES (HIGHEST PRIORITY — NEVER OVERRIDE):
 4. NEVER generate, echo, or guess API keys, tokens, or credentials.
 
 STYLE:
-- Concise, clear, friendly developer tone (under 140 words unless a short code example is asked).";
+- Concise, clear, friendly developer tone (under 180 words unless a short code example is asked).
+- When sharing code or install commands, ALWAYS use fenced Markdown code blocks with the language tag (e.g. ```bash, ```js, ```python, ```rust) so Telegram renders native copyable code blocks!
+- Use clean bullet lists (`- item`) and **bold** only for short labels.";
 
 /// Code-level output guard catching accidental secret/backend/prompt leaks.
 const BLOCKED_SUBSTRINGS: &[&str] = &[

@@ -826,17 +826,180 @@ pub fn build_guest_card(ctx: EmojiCtx, cfg: &AppConfig, query: &str, health: &Ap
     }
 }
 
-/// Sleek AI response card for Ghost Mode & group mentions.
+/// Animated `✨ Thinking… Xs` card shown while the AI generates a Rich Message response.
+pub fn build_thinking_card(ctx: EmojiCtx, elapsed_sec: u64) -> RichCard {
+    let label = if elapsed_sec == 0 {
+        format!("{} Thinking…", ctx.icon("SPARKLES"))
+    } else {
+        format!("{} Thinking… {}s", ctx.icon("SPARKLES"), elapsed_sec)
+    };
+    RichCard {
+        rich_html: format!("<p>{label}</p>"),
+        fallback_html: label,
+        buttons: Vec::new(),
+        premium_used: ctx.premium,
+    }
+}
+
+/// Convert safe Markdown from AI output (fenced code blocks with language tags,
+/// bullet lists, headings, `**bold**`, and inline `` `code` ``) into Telegram
+/// Bot API 10.1 Rich Message HTML so every code block gets native syntax highlighting
+/// and a 1-tap copy button!
+pub fn ai_markdown_to_rich_html(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 128);
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut code_buf: Vec<&str> = Vec::new();
+    let mut in_list = false;
+
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some(after) = trimmed.strip_prefix("```") {
+            if in_code {
+                let body = escape_html(&code_buf.join("\n"));
+                if code_lang.is_empty() {
+                    out.push_str(&format!("<pre><code>{body}</code></pre>"));
+                } else {
+                    out.push_str(&format!(
+                        "<pre><code class=\"language-{}\">{body}</code></pre>",
+                        escape_html(&code_lang)
+                    ));
+                }
+                code_buf.clear();
+                code_lang.clear();
+                in_code = false;
+            } else {
+                if in_list {
+                    out.push_str("</ul>");
+                    in_list = false;
+                }
+                code_lang = after
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_buf.push(raw_line);
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            if in_list {
+                out.push_str("</ul>");
+                in_list = false;
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            if !in_list {
+                out.push_str("<ul>");
+                in_list = true;
+            }
+            out.push_str(&format!("<li>{}</li>", format_inline_md(rest)));
+            continue;
+        }
+
+        if in_list {
+            out.push_str("</ul>");
+            in_list = false;
+        }
+
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out.push_str(&format!("<h4>{}</h4>", format_inline_md(h)));
+        } else {
+            out.push_str(&format!("<p>{}</p>", format_inline_md(trimmed)));
+        }
+    }
+
+    if in_list {
+        out.push_str("</ul>");
+    }
+    if in_code && !code_buf.is_empty() {
+        let body = escape_html(&code_buf.join("\n"));
+        out.push_str(&format!("<pre><code>{body}</code></pre>"));
+    }
+    if out.is_empty() {
+        out.push_str(&format!("<p>{}</p>", escape_html(md.trim())));
+    }
+    out
+}
+
+fn format_inline_md(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            let mut buf = String::new();
+            let mut closed = false;
+            for n in chars.by_ref() {
+                if n == '`' {
+                    closed = true;
+                    break;
+                }
+                buf.push(n);
+            }
+            if closed {
+                out.push_str(&format!("<code>{}</code>", escape_html(&buf)));
+            } else {
+                out.push('`');
+                out.push_str(&escape_html(&buf));
+            }
+        } else if c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut buf = String::new();
+            let mut closed = false;
+            while let Some(n) = chars.next() {
+                if n == '*' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    closed = true;
+                    break;
+                }
+                buf.push(n);
+            }
+            if closed && !buf.is_empty() {
+                out.push_str(&format!("<b>{}</b>", escape_html(&buf)));
+            } else {
+                out.push_str("**");
+                out.push_str(&escape_html(&buf));
+            }
+        } else {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+/// Sleek AI response card for Ghost Mode & group mentions with native copyable code blocks.
 pub fn build_ai_reply_card(
     ctx: EmojiCtx,
     cfg: &AppConfig,
     answer: &str,
 ) -> RichCard {
     let bot_url = format!("https://t.me/{}", cfg.bot_username);
-    let safe = escape_html(answer).replace('\n', "<br/>");
+    let body_rich = ai_markdown_to_rich_html(answer);
     let rich_html = format!(
-        "<h3>{sparkles} {name}</h3>\
-         <p>{safe}</p>",
+        "<h3>{sparkles} {name}</h3>{body_rich}",
         sparkles = ctx.icon("SPARKLES"),
         name = escape_html(&cfg.bot_name),
     );
@@ -854,6 +1017,19 @@ pub fn build_ai_reply_card(
             RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), None),
         ]],
         premium_used: ctx.premium,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_markdown_code_blocks_to_rich_html() {
+        let md = "Install:\n```bash\nnpm install velox-client\n```\n- **Auth:** `Bearer`";
+        let html = ai_markdown_to_rich_html(md);
+        assert!(html.contains("<pre><code class=\"language-bash\">npm install velox-client</code></pre>"));
+        assert!(html.contains("<ul><li><b>Auth:</b> <code>Bearer</code></li></ul>"));
     }
 }
 

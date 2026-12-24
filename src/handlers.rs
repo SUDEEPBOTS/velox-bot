@@ -10,6 +10,7 @@ use crate::ui::rich::{
     build_admin_card, build_ai_reply_card, build_broadcast_summary_card, build_docs_card,
     build_guest_card, build_help_card, build_key_card, build_plan_card, build_plans_card,
     build_revoke_confirm_card, build_settings_card, build_start_card, build_status_card,
+    build_thinking_card,
 };
 use std::sync::Arc;
 use tracing::info;
@@ -102,6 +103,8 @@ fn is_shortcut_or_greeting(q: &str) -> bool {
 }
 
 /// Handle Telegram Bot API 10.1+ Ghost Mode (`guest_message`) from any chat without being a member.
+/// Sends an immediate `✨ Thinking…` placeholder with live timer and edits it in-place with
+/// the final Rich Message (copyable code blocks + premium emojis) once the AI finishes!
 pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
     let Some(qid) = msg.guest_query_id.clone() else {
         return;
@@ -114,12 +117,52 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
     info!("GUEST user={:?} q={:?}", msg.from.as_ref().map(|u| u.id), query);
 
     if !is_shortcut_or_greeting(&query) && state.ai.enabled() {
-        if let Some((answer, provider)) = state.ai.ask(&query).await {
-            info!("GUEST AI replied via {provider}");
-            let card = build_ai_reply_card(ctx, &state.cfg, &answer);
-            state.bot.answer_guest_query(&qid, &state.cfg.bot_name, &card).await;
-            return;
+        let thinking = build_thinking_card(ctx, 0);
+        let maybe_imid = state
+            .bot
+            .answer_guest_query(&qid, &state.cfg.bot_name, &thinking)
+            .await;
+
+        let t0 = std::time::Instant::now();
+        let ai_fut = state.ai.ask(&query);
+        tokio::pin!(ai_fut);
+
+        let result = if let Some(ref imid) = maybe_imid {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    res = &mut ai_fut => break res,
+                    _ = tick.tick() => {
+                        let secs = t0.elapsed().as_secs().max(1);
+                        let upd = build_thinking_card(ctx, secs);
+                        state.bot.edit_inline_card(imid, &upd).await;
+                    }
+                }
+            }
+        } else {
+            ai_fut.await
+        };
+
+        let final_card = if let Some((answer, provider)) = result {
+            info!("GUEST AI replied via {provider} ({}ms)", t0.elapsed().as_millis());
+            build_ai_reply_card(ctx, &state.cfg, &answer)
+        } else {
+            let h = state.health.fetch(false).await;
+            build_guest_card(
+                ctx,
+                &state.cfg,
+                &query,
+                &h,
+                process_ram_mb(),
+                state.store.total_requests_aggregate().await,
+            )
+        };
+
+        if let Some(imid) = maybe_imid {
+            state.bot.edit_inline_card(&imid, &final_card).await;
         }
+        return;
     }
 
     let h = state.health.fetch(false).await;
@@ -154,12 +197,56 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
                 .or_else(|| if replied_to_bot { Some(text.trim().to_string()) } else { None });
             if let Some(q) = mention_q {
                 if !is_shortcut_or_greeting(&q) && state.ai.enabled() {
-                    if let Some((answer, provider)) = state.ai.ask(&q).await {
-                        info!("GROUP AI replied via {provider}");
+                    let thinking = build_thinking_card(ctx, 0);
+                    let maybe_mid = state
+                        .bot
+                        .send_card_get_id(chat_id, Some(msg.message_id), &thinking)
+                        .await;
+                    let t0 = std::time::Instant::now();
+                    let ai_fut = state.ai.ask(&q);
+                    tokio::pin!(ai_fut);
+
+                    let result = if let Some(mid) = maybe_mid {
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                        tick.tick().await;
+                        loop {
+                            tokio::select! {
+                                res = &mut ai_fut => break res,
+                                _ = tick.tick() => {
+                                    let secs = t0.elapsed().as_secs().max(1);
+                                    state.bot.edit_card(chat_id, mid, &build_thinking_card(ctx, secs)).await;
+                                }
+                            }
+                        }
+                    } else {
+                        ai_fut.await
+                    };
+
+                    if let Some((answer, provider)) = result {
+                        info!("GROUP AI replied via {provider} ({}ms)", t0.elapsed().as_millis());
                         let card = build_ai_reply_card(ctx, &state.cfg, &answer);
-                        state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                        if let Some(mid) = maybe_mid {
+                            state.bot.edit_card(chat_id, mid, &card).await;
+                        } else {
+                            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                        }
                         return;
                     }
+                    let h = state.health.fetch(false).await;
+                    let fallback = build_guest_card(
+                        ctx,
+                        &state.cfg,
+                        &q,
+                        &h,
+                        process_ram_mb(),
+                        state.store.total_requests_aggregate().await,
+                    );
+                    if let Some(mid) = maybe_mid {
+                        state.bot.edit_card(chat_id, mid, &fallback).await;
+                    } else {
+                        state.bot.send_card(chat_id, Some(msg.message_id), &fallback).await;
+                    }
+                    return;
                 }
                 let h = state.health.fetch(false).await;
                 let ram = process_ram_mb();
