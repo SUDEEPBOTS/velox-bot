@@ -142,9 +142,17 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
     let (user, ctx) = load_user_and_ctx(&state, from.id, uname, &from.first_name, from.is_premium).await;
 
     let Some((cmd, args)) = parse_command(&text) else {
-        // Respond to `@Apiveloxbot` mentions in groups (AI or welcome/shortcut card).
+        // Respond in groups when mentioned (`@Apiveloxbot ...`) OR when someone
+        // replies directly to one of our bot's messages.
         if is_group {
-            if let Some(q) = extract_bot_mention_query(&text, &state.cfg.bot_username) {
+            let replied_to_bot = reply_to_message
+                .as_ref()
+                .and_then(|r| r.from.as_ref())
+                .and_then(|u| u.username.as_deref())
+                .is_some_and(|u| u.eq_ignore_ascii_case(&state.cfg.bot_username));
+            let mention_q = extract_bot_mention_query(&text, &state.cfg.bot_username)
+                .or_else(|| if replied_to_bot { Some(text.trim().to_string()) } else { None });
+            if let Some(q) = mention_q {
                 if !is_shortcut_or_greeting(&q) && state.ai.enabled() {
                     if let Some((answer, provider)) = state.ai.ask(&q).await {
                         info!("GROUP AI replied via {provider}");
