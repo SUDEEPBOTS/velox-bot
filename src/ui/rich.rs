@@ -827,11 +827,17 @@ pub fn build_guest_card(ctx: EmojiCtx, cfg: &AppConfig, query: &str, health: &Ap
 }
 
 /// Animated `✨ Thinking… Xs` card shown while the AI generates a Rich Message response.
-pub fn build_thinking_card(ctx: EmojiCtx, elapsed_sec: u64) -> RichCard {
-    let label = if elapsed_sec == 0 {
+pub fn build_thinking_card(ctx: EmojiCtx, elapsed_tenths: u64) -> RichCard {
+    let label = if elapsed_tenths == 0 {
         format!("{} Thinking…", ctx.icon("SPARKLES"))
     } else {
-        format!("{} Thinking… {}s", ctx.icon("SPARKLES"), elapsed_sec)
+        let secs = elapsed_tenths / 10;
+        let frac = elapsed_tenths % 10;
+        if secs == 0 {
+            format!("{} Thinking… 0.{frac}s", ctx.icon("SPARKLES"))
+        } else {
+            format!("{} Thinking… {secs}s", ctx.icon("SPARKLES"))
+        }
     };
     RichCard {
         rich_html: format!("<p>{label}</p>"),
@@ -915,7 +921,9 @@ pub fn ai_markdown_to_rich_html(md: &str) -> String {
             in_list = false;
         }
 
-        if let Some(h) = trimmed
+        if let Some(q) = trimmed.strip_prefix("> ") {
+            out.push_str(&format!("<blockquote>{}</blockquote>", format_inline_md(q)));
+        } else if let Some(h) = trimmed
             .strip_prefix("### ")
             .or_else(|| trimmed.strip_prefix("## "))
             .or_else(|| trimmed.strip_prefix("# "))
@@ -990,17 +998,27 @@ fn format_inline_md(line: &str) -> String {
     out
 }
 
-/// Sleek AI response card for Ghost Mode & group mentions with native copyable code blocks.
+/// Sleek, uncluttered AI response card with native copyable code blocks,
+/// optional collapsible detail block for long answers, premium emoji accents,
+/// and NO repetitive buttons on every reply.
 pub fn build_ai_reply_card(
     ctx: EmojiCtx,
     cfg: &AppConfig,
     answer: &str,
 ) -> RichCard {
-    let bot_url = format!("https://t.me/{}", cfg.bot_username);
     let body_rich = ai_markdown_to_rich_html(answer);
+    let body_wrapped = if answer.chars().count() > 900 {
+        format!(
+            "<details open><summary>{info} Full Answer</summary>{body_rich}</details>",
+            info = ctx.icon("INFO"),
+        )
+    } else {
+        body_rich
+    };
     let rich_html = format!(
-        "<h3>{sparkles} {name}</h3>{body_rich}",
+        "<h3>{sparkles} {name} {bolt}</h3>{body_wrapped}",
         sparkles = ctx.icon("SPARKLES"),
+        bolt = ctx.icon("BOLT"),
         name = escape_html(&cfg.bot_name),
     );
     let fallback_html = format!(
@@ -1012,10 +1030,7 @@ pub fn build_ai_reply_card(
     RichCard {
         rich_html,
         fallback_html,
-        buttons: vec![vec![
-            RichButton::url(ctx, Some("PLAY"), "Home", format!("{bot_url}?start=home"), Some(BtnStyle::Primary)),
-            RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), None),
-        ]],
+        buttons: Vec::new(),
         premium_used: ctx.premium,
     }
 }

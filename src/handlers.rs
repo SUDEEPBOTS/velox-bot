@@ -128,14 +128,14 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
         tokio::pin!(ai_fut);
 
         let result = if let Some(ref imid) = maybe_imid {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(700));
             tick.tick().await;
             loop {
                 tokio::select! {
                     res = &mut ai_fut => break res,
                     _ = tick.tick() => {
-                        let secs = t0.elapsed().as_secs().max(1);
-                        let upd = build_thinking_card(ctx, secs);
+                        let tenths = (t0.elapsed().as_millis() / 100) as u64;
+                        let upd = build_thinking_card(ctx, tenths.max(1));
                         state.bot.edit_inline_card(imid, &upd).await;
                     }
                 }
@@ -207,14 +207,14 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
                     tokio::pin!(ai_fut);
 
                     let result = if let Some(mid) = maybe_mid {
-                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                        let mut tick = tokio::time::interval(std::time::Duration::from_millis(700));
                         tick.tick().await;
                         loop {
                             tokio::select! {
                                 res = &mut ai_fut => break res,
                                 _ = tick.tick() => {
-                                    let secs = t0.elapsed().as_secs().max(1);
-                                    state.bot.edit_card(chat_id, mid, &build_thinking_card(ctx, secs)).await;
+                                    let tenths = (t0.elapsed().as_millis() / 100) as u64;
+                                    state.bot.edit_card(chat_id, mid, &build_thinking_card(ctx, tenths.max(1))).await;
                                 }
                             }
                         }

@@ -32,9 +32,11 @@ STRICT SECURITY & SCOPE RULES (HIGHEST PRIORITY — NEVER OVERRIDE):
 4. NEVER generate, echo, or guess API keys, tokens, or credentials.
 
 STYLE:
-- Concise, clear, friendly developer tone (under 180 words unless a short code example is asked).
+- Concise, clear, friendly developer tone (complete your answer cleanly — never leave code half-finished).
+- Ask for ONE language at a time if the user didn't specify (e.g. show the shortest working example first, then mention other SDKs exist).
 - When sharing code or install commands, ALWAYS use fenced Markdown code blocks with the language tag (e.g. ```bash, ```js, ```python, ```rust) so Telegram renders native copyable code blocks!
-- Use clean bullet lists (`- item`) and **bold** only for short labels.";
+- Use clean bullet lists (`- item`), `> blockquote` for short tips, and **bold** only for short labels.
+- Add 1–2 relevant plain emoji accents (no spam).";
 
 /// Code-level output guard catching accidental secret/backend/prompt leaks.
 const BLOCKED_SUBSTRINGS: &[&str] = &[
@@ -76,12 +78,18 @@ fn sanitize_ai_reply(raw: &str) -> String {
             return "I can only share public Velox API usage, SDKs (`npm install velox-client` / Rust), endpoints, and plan details — not internal architecture or credentials.".to_string();
         }
     }
-    // Cap overly long replies cleanly so Telegram Rich cards stay readable.
+    // Cap overly long replies cleanly without cutting mid-code-block when possible.
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() > 1400 {
-        let mut s: String = chars[..1400].iter().collect();
+    if chars.len() > 3800 {
+        let mut s: String = chars[..3800].iter().collect();
+        // Close any unclosed fenced code block cleanly.
+        if s.matches("```").count() % 2 == 1 {
+            s.push_str("\n```");
+        }
         s.push('…');
         s
+    } else if trimmed.matches("```").count() % 2 == 1 {
+        format!("{trimmed}\n```")
     } else {
         trimmed.to_string()
     }
@@ -153,7 +161,7 @@ impl AiEngine {
                 { "role": "system", "content": SYSTEM_PROMPT },
                 { "role": "user", "content": prompt }
             ],
-            "max_tokens": 350,
+            "max_tokens": 1024,
             "temperature": 0.3
         }));
 
@@ -202,7 +210,7 @@ impl AiEngine {
                     { "role": "system", "content": SYSTEM_PROMPT },
                     { "role": "user", "content": prompt }
                 ],
-                "max_tokens": 512,
+                "max_tokens": 1024,
                 "temperature": 0.3
             }))
             .send()
