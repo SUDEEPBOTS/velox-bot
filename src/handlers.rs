@@ -12,9 +12,35 @@ use crate::ui::rich::{
     build_plans_card, build_revoke_confirm_card, build_settings_card, build_start_card,
     build_status_card, build_thinking_card,
 };
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::info;
+
+static MAINT_COOLDOWN: Lazy<Mutex<HashMap<(i64, i64), Instant>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn should_send_maintenance(chat_id: i64, user_id: i64, is_group: bool) -> bool {
+    let window = if is_group {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(15)
+    };
+    let now = Instant::now();
+    let mut map = MAINT_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 500 {
+        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(120));
+    }
+    if let Some(last) = map.get(&(chat_id, user_id)) {
+        if now.duration_since(*last) < window {
+            return false;
+        }
+    }
+    map.insert((chat_id, user_id), now);
+    true
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -201,26 +227,33 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
     let (user, ctx) = load_user_and_ctx(&state, from.id, uname, &from.first_name, from.is_premium).await;
 
     if state.maintenance.load(Ordering::Relaxed) && !is_owner(&state.cfg, from.id) {
-        let card = build_maintenance_card(ctx);
         if is_group {
             let replied_to_bot = reply_to_message
                 .as_ref()
                 .and_then(|r| r.from.as_ref())
                 .and_then(|u| u.username.as_deref())
                 .is_some_and(|u| u.eq_ignore_ascii_case(&state.cfg.bot_username));
-            if parse_command(&text).is_some()
-                || extract_bot_mention_query(&text, &state.cfg.bot_username).is_some()
-                || replied_to_bot
-            {
-                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+            let explicitly_targeted_cmd = parse_command_for_bot(&text, &state.cfg.bot_username)
+                .is_some_and(|(_, _, targeted)| targeted);
+            let mentioned = extract_bot_mention_query(&text, &state.cfg.bot_username).is_some();
+            if explicitly_targeted_cmd || mentioned || replied_to_bot {
+                if should_send_maintenance(chat_id, from.id, true) {
+                    let card = build_maintenance_card(ctx);
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
             }
-        } else {
+        } else if should_send_maintenance(chat_id, from.id, false) {
+            let card = build_maintenance_card(ctx);
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         return;
     }
 
-    let Some((cmd, args)) = parse_command(&text) else {
+    let Some((cmd, args, _)) = parse_command_for_bot(&text, &state.cfg.bot_username) else {
+        // Ignore commands explicitly targeted at another bot (e.g. `/play@OtherBot`).
+        if text.trim_start().starts_with('/') {
+            return;
+        }
         // Respond in groups when mentioned (`@Apiveloxbot ...`) OR when someone
         // replies directly to one of our bot's messages.
         if is_group {
@@ -941,18 +974,29 @@ fn simple_card(ctx: EmojiCtx, icon: &str, title: &str, body_html: &str) -> RichC
     }
 }
 
-fn parse_command(text: &str) -> Option<(String, &str)> {
+fn parse_command_for_bot<'a>(text: &'a str, bot_username: &str) -> Option<(String, &'a str, bool)> {
     let trimmed = text.trim();
     let rest = trimmed.strip_prefix('/')?;
     let (head, args) = match rest.split_once(char::is_whitespace) {
         Some((h, a)) => (h, a.trim()),
         None => (rest, ""),
     };
-    let cmd = head.split('@').next()?.trim().to_ascii_lowercase();
+    let mut parts = head.splitn(2, '@');
+    let cmd = parts.next()?.trim().to_ascii_lowercase();
     if cmd.is_empty() {
         return None;
     }
-    Some((cmd, args))
+    let targeted_this_bot = match parts.next() {
+        Some(target) if !target.trim().is_empty() => {
+            let me = bot_username.trim_start_matches('@');
+            if !target.trim().eq_ignore_ascii_case(me) {
+                return None;
+            }
+            true
+        }
+        _ => false,
+    };
+    Some((cmd, args, targeted_this_bot))
 }
 
 #[cfg(test)]
@@ -961,12 +1005,19 @@ mod tests {
 
     #[test]
     fn parses_bot_commands() {
-        assert_eq!(parse_command("/start"), Some(("start".into(), "")));
         assert_eq!(
-            parse_command("/setplan@VeloxAPIBot 123 ultra 30"),
-            Some(("setplan".into(), "123 ultra 30"))
+            parse_command_for_bot("/start", "Apiveloxai"),
+            Some(("start".into(), "", false))
         );
-        assert_eq!(parse_command("plain text"), None);
+        assert_eq!(
+            parse_command_for_bot("/setplan@Apiveloxai 123 ultra 30", "Apiveloxai"),
+            Some(("setplan".into(), "123 ultra 30", true))
+        );
+        assert_eq!(
+            parse_command_for_bot("/play@OtherMusicBot espresso", "Apiveloxai"),
+            None
+        );
+        assert_eq!(parse_command_for_bot("plain text", "Apiveloxai"), None);
         assert_eq!(extract_bot_mention_query("@Apiveloxbot", "Apiveloxbot"), Some("".into()));
         assert_eq!(extract_bot_mention_query("@Apiveloxbot hi", "Apiveloxbot"), Some("hi".into()));
         assert_eq!(extract_bot_mention_query("@apiveloxbot api docs", "Apiveloxbot"), Some("api docs".into()));
