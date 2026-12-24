@@ -225,7 +225,7 @@ impl AppConfig {
             cf_api_token: opt_non_empty("CF_API_TOKEN"),
             cf_auth_email: opt_non_empty("CF_AUTH_EMAIL"),
             cf_auth_key: opt_non_empty("CF_AUTH_KEY"),
-            cf_ai_model: opt_env("CF_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct"),
+            cf_ai_model: opt_env("CF_AI_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
             inception_api_key: opt_non_empty("INCEPTION_API_KEY"),
             inception_url: opt_env(
                 "INCEPTION_API_URL",

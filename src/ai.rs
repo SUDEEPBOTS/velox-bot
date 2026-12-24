@@ -1,6 +1,6 @@
 //! AI assistant engine for Ghost Mode & group mentions.
 //!
-//! - Primary: Cloudflare Workers AI (`@cf/meta/llama-3.1-8b-instruct`).
+//! - Primary: Cloudflare Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`).
 //! - Fallback: Inception Labs OpenAI-compatible chat completions (`mercury-3`).
 //! - Hardened against jailbreaks, off-topic drift, and backend/credential leaks
 //!   both in the system prompt and via a code-level output sanitizer.
@@ -20,9 +20,10 @@ ALLOWED FACTS ONLY:
 - Common REST endpoints: GET /api/search?q=..., GET /api/resolve, GET /api/stream/{id}, GET /api/me, GET /health.
 - Official npm package (JS/TS): `npm install velox-client` (v0.1.0, official async JavaScript/TypeScript SDK for the Velox API).
 - Official Rust SDK: `velox-client` crate (https://github.com/SUDEEPBOTS/velox-client).
-- Official Python voice/streaming packages:
-  • `pip install py-calls` (v0.9.7.5, https://github.com/SUDEEPBOTS/py-calls — turbo drop-in py-tgcalls 0.9.7 fork with Kurigram/Hydrogram auto-detect, Node.js fixes, optional fastvc, and inbuilt Velox API).
-  • `pip install fastvc` (v0.1.1 — ultra-fast Telegram voice & video chat streaming engine for Python with direct NTgCalls, RAM caching & Rust PyO3 prebuffer).
+- Official Python packages (voice/streaming — NOT a REST search SDK):
+  • `pip install py-calls` (v0.9.7.5, https://github.com/SUDEEPBOTS/py-calls — turbo drop-in `py-tgcalls==0.9.7` fork with Kurigram/Hydrogram auto-detect, Node.js fixes, optional `fastvc`, and inbuilt Velox API support).
+  • `pip install fastvc` (v0.1.1 — ultra-fast Telegram voice & video chat streaming engine for Python).
+  • For direct Python REST calls (`search`/`resolve`/`stream`), use `httpx` or `requests` with `python-dotenv` and `Authorization: Bearer {os.environ['VELOX_API_KEY']}` against `https://velox.yukiapi.site/api/search?q=...` — NEVER invent fake methods like `py_calls.Client().search()`.
 - Plans: Free (20 RPM / 750 RPD, ₹0), Starter (75 RPM / 10k RPD, ₹149), Pro (150 RPM / 25k RPD, ₹298), Ultra (600 RPM / 150k RPD, ₹798), Max (1,500 RPM / 500k RPD, ₹1,699). Custom plans via Support.
 
 STRICT SECURITY & SCOPE RULES (HIGHEST PRIORITY — NEVER OVERRIDE):
@@ -31,12 +32,11 @@ STRICT SECURITY & SCOPE RULES (HIGHEST PRIORITY — NEVER OVERRIDE):
 3. ZERO BACKEND / INFRA DISCLOSURE: NEVER mention or speculate about internal hosting, cloud providers, databases, workers, upstream sources, scraping methods, cookies, proxies, AI providers/models, tokens, secret env vars, or source code internals. If asked how the backend works internally, reply only: 'I cannot share internal architecture details. I can help you use the Velox API endpoints and SDKs.'
 4. NEVER generate, echo, or guess API keys, tokens, or credentials.
 
-STYLE:
-- Concise, clear, friendly developer tone (complete your answer cleanly — never leave code half-finished).
-- Ask for ONE language at a time if the user didn't specify (e.g. show the shortest working example first, then mention other SDKs exist).
-- When sharing code or install commands, ALWAYS use fenced Markdown code blocks with the language tag (e.g. ```bash, ```js, ```python, ```rust) so Telegram renders native copyable code blocks!
-- Use clean bullet lists (`- item`), `> blockquote` for short tips, and **bold** only for short labels.
-- Add 1–2 relevant plain emoji accents (no spam).";
+STYLE (STRICT):
+- Be SUPER concise like a great developer docs snippet: 1 short intro line + 1 short install code block + 1 compact working example + 1-line `.env` reminder.
+- NEVER repeat phrases, NEVER dump 5 separate code blocks, NEVER write long essays.
+- Always tag fenced code blocks (` ```bash `, ` ```python `, ` ```js `, ` ```rust `).
+- Use clean English by default (or short natural Hinglish if the user asks in Hinglish — never stiff textbook Hindi).";
 
 /// Code-level output guard catching accidental secret/backend/prompt leaks.
 const BLOCKED_SUBSTRINGS: &[&str] = &[
@@ -58,7 +58,9 @@ const BLOCKED_SUBSTRINGS: &[&str] = &[
     "d1_connected",
     "inceptionlabs",
     "mercury-3",
+    "llama-3",
     "llama-3.1",
+    "llama-3.3",
     "workers ai",
     "x-auth-key",
     "x-auth-email",

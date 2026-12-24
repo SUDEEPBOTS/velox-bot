@@ -1051,9 +1051,9 @@ pub fn build_ai_reply_card(
 ) -> RichCard {
     let (e1, e2) = pick_ai_emoji_pair(query, answer);
     let body_rich = ai_markdown_to_rich_html(answer);
-    let body_wrapped = if answer.chars().count() > 900 {
+    let body_wrapped = if answer.chars().count() > 1400 {
         format!(
-            "<details open><summary>{info} Full Answer</summary>{body_rich}</details>",
+            "<details><summary>{info} Expand Full Answer</summary>{body_rich}</details>",
             info = ctx.icon("INFO"),
         )
     } else {
