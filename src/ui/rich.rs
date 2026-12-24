@@ -507,12 +507,11 @@ pub fn build_docs_card(ctx: EmojiCtx, cfg: &AppConfig) -> RichCard {
               import { VeloxClient } from \"velox-client\";\n\
               const client = new VeloxClient(process.env.VELOX_API_KEY);\n\
               const res = await client.search(\"espresso\");";
-    let py = format!(
-        "import os, requests\n\
-         r = requests.get(\"{}/api/me\", headers={{\"Authorization\": f\"Bearer {{os.environ['VELOX_API_KEY']}}\"}})\n\
-         print(r.json())",
-        cfg.api_base_url
-    );
+    let py = "pip install py-calls\n\
+              from pytgcalls.velox import VeloxClient, extract_audio_url\n\
+              client = VeloxClient()  # reads VELOX_API_KEY from env\n\
+              data = await client.resolve(\"espresso\")\n\
+              audio_url = extract_audio_url(data)";
 
     let rich_html = format!(
         "<h3>{box_i} Quickstart</h3>\

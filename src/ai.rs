@@ -61,27 +61,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
   (Also available: `client.search("espresso", 5, false).await?` and `client.quota().await?`.)
-- Python REST integration (`pip install httpx python-dotenv`) — use ONE clean async script:
+- Official Python Client (built into `py-calls` v0.9.7.5 — SUDEEPBOTS turbo drop-in `py-tgcalls==0.9.7` fork with optional `fastvc` & inbuilt Velox resolver; if `py-tgcalls` is installed, run `pip uninstall -y py-tgcalls` first):
+  Install: `pip install py-calls` (optional speedup: `pip install fastvc`)
 ```python
 import asyncio
-import os
-import httpx
-from dotenv import load_dotenv
-
-load_dotenv()
-BASE = "https://velox.yukiapi.site"
-HEADERS = {"Authorization": f"Bearer {os.environ['VELOX_API_KEY']}"}
+from pytgcalls.velox import VeloxClient, extract_audio_url
 
 async def main():
-    async with httpx.AsyncClient(base_url=BASE, headers=HEADERS, timeout=20) as client:
-        search = (await client.get("/api/search", params={"q": "espresso"})).json()
-        print(search)
+    client = VeloxClient()  # reads VELOX_API_KEY from env (or pass api_key=...)
+    data = await client.resolve("espresso")  # query, video_id=, or YouTube URL
+    audio_url = extract_audio_url(data)
+    print(audio_url)
 
 asyncio.run(main())
 ```
-- Python voice/VC streaming packages (mention only as package names — NEVER write `from py_calls import`, `py_calls.Client`, or fake code examples for them):
-  • `pip install py-calls` (v0.9.7.5 — drop-in `py-tgcalls==0.9.7` fork with Kurigram/Hydrogram auto-detect, optional `fastvc`, inbuilt Velox API support)
-  • `pip install fastvc` (v0.1.1 — ultra-fast Telegram VC streaming engine for Python)
+  (Inside a Telegram VC music bot, you can also pass `velox:<query or video_id>` directly to `AudioPiped` / `AudioVideoPiped`, or use `client.resolve_sync("espresso")` for sync code. Available `VeloxClient` methods ONLY: `resolve`, `resolve_sync`, plus module helpers `extract_audio_url`, `extract_video_url`. There is NO `VeloxClient.search()` or `from py_calls import Client` — NEVER invent them!)
+- Raw Python REST (only if the user specifically asks for raw HTTP `/api/search` without `py-calls`): `pip install httpx python-dotenv` using `Authorization: Bearer {os.environ['VELOX_API_KEY']}` against `https://velox.yukiapi.site/api/search?q=espresso`.
+- There is no separate `velox-client` package on PyPI — always recommend **`py-calls`** (`from pytgcalls.velox import VeloxClient`) as the official Python Velox client!
 - Plans: Free (20 RPM / 750 RPD, ₹0), Starter (75 RPM / 10k RPD, ₹149), Pro (150 RPM / 25k RPD, ₹298), Ultra (600 RPM / 150k RPD, ₹798), Max (1,500 RPM / 500k RPD, ₹1,699). Custom plans via Support.
 
 SAFETY & SCOPE:
