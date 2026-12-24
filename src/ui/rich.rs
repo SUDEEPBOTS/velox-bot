@@ -502,6 +502,11 @@ pub fn build_docs_card(ctx: EmojiCtx, cfg: &AppConfig) -> RichCard {
                 let client = VeloxClient::new(std::env::var(\"VELOX_API_KEY\")?)?;\n\
                 let track = client.resolve(\"espresso\").await?;\n\
                 client.download_audio(&track.id, \"track.webm\", DownloadOptions::default()).await?;";
+    let js = "npm install velox-client\n\
+              // Store VELOX_API_KEY in .env\n\
+              import { VeloxClient } from \"velox-client\";\n\
+              const client = new VeloxClient(process.env.VELOX_API_KEY);\n\
+              const res = await client.search(\"espresso\");";
     let py = format!(
         "import os, requests\n\
          r = requests.get(\"{}/api/me\", headers={{\"Authorization\": f\"Bearer {{os.environ['VELOX_API_KEY']}}\"}})\n\
@@ -514,18 +519,22 @@ pub fn build_docs_card(ctx: EmojiCtx, cfg: &AppConfig) -> RichCard {
          <p>Base URL: <code>{api}</code></p>\
          <details open><summary>{bolt} cURL</summary>\
          <pre><code class=\"language-bash\">{curl_e}</code></pre></details>\
+         <details><summary>{star} Node.js / TS (npm)</summary>\
+         <pre><code class=\"language-js\">{js_e}</code></pre></details>\
          <details><summary>{cpu} Rust (velox-client)</summary>\
          <pre><code class=\"language-rust\">{rust_e}</code></pre></details>\
          <details><summary>{sparkles} Python</summary>\
          <pre><code class=\"language-python\">{py_e}</code></pre></details>\
-         <footer>{shield} Store VELOX_API_KEY in .env using python-dotenv or dotenvy.</footer>",
+         <footer>{shield} Store VELOX_API_KEY in .env using dotenv, python-dotenv, or dotenvy.</footer>",
         box_i = ctx.icon("BOX"),
         bolt = ctx.icon("BOLT"),
+        star = ctx.icon("STAR"),
         cpu = ctx.icon("CPU"),
         sparkles = ctx.icon("SPARKLES"),
         shield = ctx.icon("SHIELD"),
         api = escape_html(&cfg.api_base_url),
         curl_e = escape_html(&curl),
+        js_e = escape_html(js),
         rust_e = escape_html(rust),
         py_e = escape_html(&py),
     );
