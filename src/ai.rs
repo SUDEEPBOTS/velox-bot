@@ -79,7 +79,7 @@ async def main():
 
 asyncio.run(main())
 ```
-- Python voice/VC streaming packages (NOT REST search SDKs — NEVER invent `py_calls.Client().search()`):
+- Python voice/VC streaming packages (mention only as package names — NEVER write `from py_calls import`, `py_calls.Client`, or fake code examples for them):
   • `pip install py-calls` (v0.9.7.5 — drop-in `py-tgcalls==0.9.7` fork with Kurigram/Hydrogram auto-detect, optional `fastvc`, inbuilt Velox API support)
   • `pip install fastvc` (v0.1.1 — ultra-fast Telegram VC streaming engine for Python)
 - Plans: Free (20 RPM / 750 RPD, ₹0), Starter (75 RPM / 10k RPD, ₹149), Pro (150 RPM / 25k RPD, ₹298), Ultra (600 RPM / 150k RPD, ₹798), Max (1,500 RPM / 500k RPD, ₹1,699). Custom plans via Support.
@@ -140,6 +140,35 @@ fn sanitize_ai_reply(raw: &str) -> String {
             return "I can only share public Velox API usage, SDKs (`npm install velox-client` / Rust), endpoints, and plan details — not internal architecture or credentials.".to_string();
         }
     }
+    // Strip nagging boilerplate `.env` reminder sentences models love to append.
+    let cleaned_lines: Vec<&str> = trimmed
+        .lines()
+        .filter(|line| {
+            let l = line.trim().to_ascii_lowercase();
+            let is_nag_env = (l.starts_with("remember to store")
+                || l.starts_with("don't forget to store")
+                || l.starts_with("make sure to store")
+                || l.starts_with("be sure to store")
+                || l.starts_with("always store"))
+                && (l.contains("velox_api_key") || l.contains(".env"));
+            !is_nag_env
+        })
+        .collect();
+    let trimmed_cow = cleaned_lines.join("\n").trim().to_string();
+    let trimmed = trimmed_cow.as_str();
+    // Strip trailing sentence when appended on the same line after a normal sentence.
+    let trimmed = [
+        " Make sure to store your `VELOX_API_KEY` in a `.env` file or as an environment variable.",
+        " Make sure to store your VELOX_API_KEY in a .env file or as an environment variable.",
+        " Remember to store your `VELOX_API_KEY` in a `.env` file.",
+        " Remember to store your VELOX_API_KEY in a .env file.",
+        " Don't forget to store your `VELOX_API_KEY` in a `.env` file.",
+        " Don't forget to store your VELOX_API_KEY in a .env file.",
+    ]
+    .iter()
+    .fold(trimmed, |acc, pat| acc.strip_suffix(pat).unwrap_or(acc))
+    .trim();
+
     // Cap overly long replies cleanly without cutting mid-code-block when possible.
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() > 3800 {
@@ -461,5 +490,9 @@ mod tests {
         assert!(sanitize_ai_reply("key is vx_live_abcdef").contains("public Velox API"));
         assert!(sanitize_ai_reply("Powered by mercury-3").contains("public Velox API"));
         assert!(sanitize_ai_reply("Check KEYS_DB table").contains("public Velox API"));
+        let stripped = sanitize_ai_reply("Here is the code.\nRemember to store your VELOX_API_KEY in a .env file.");
+        assert!(!stripped.to_lowercase().contains("remember to store"));
+        let stripped2 = sanitize_ai_reply("Replace query. Make sure to store your `VELOX_API_KEY` in a `.env` file or as an environment variable.");
+        assert!(!stripped2.to_lowercase().contains("make sure to store"));
     }
 }
