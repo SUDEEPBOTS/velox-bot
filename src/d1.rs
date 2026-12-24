@@ -33,6 +33,10 @@ pub struct BotUserRecord {
     pub has_key: bool,
     pub expires_at: Option<i64>,
     pub emoji_mode: EmojiMode,
+    pub ip_whitelist: String,
+    pub renew_notify: bool,
+    pub quota_notify: bool,
+    pub renew_notified_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -250,12 +254,25 @@ impl Store {
                has_key INTEGER NOT NULL DEFAULT 0,
                expires_at INTEGER,
                emoji_mode TEXT NOT NULL DEFAULT 'premium',
+               ip_whitelist TEXT NOT NULL DEFAULT '',
+               renew_notify INTEGER NOT NULL DEFAULT 1,
+               quota_notify INTEGER NOT NULL DEFAULT 1,
+               renew_notified_at INTEGER,
                created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL
              );",
             vec![],
         )
         .await?;
+        // Safe idempotent migrations for existing D1 deployments.
+        for alter in [
+            "ALTER TABLE bot_users ADD COLUMN ip_whitelist TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE bot_users ADD COLUMN renew_notify INTEGER NOT NULL DEFAULT 1;",
+            "ALTER TABLE bot_users ADD COLUMN quota_notify INTEGER NOT NULL DEFAULT 1;",
+            "ALTER TABLE bot_users ADD COLUMN renew_notified_at INTEGER;",
+        ] {
+            let _ = d1.query(alter, vec![]).await;
+        }
         Ok(())
     }
 
@@ -289,7 +306,9 @@ impl Store {
                 let rows = d1
                     .query(
                         "SELECT user_id, username, first_name, key_id, key_prefix, key_hash, plan,
-                                channel_joined, has_key, expires_at, emoji_mode, created_at, updated_at
+                                channel_joined, has_key, expires_at, emoji_mode,
+                                ip_whitelist, renew_notify, quota_notify, renew_notified_at,
+                                created_at, updated_at
                          FROM bot_users WHERE user_id = ? LIMIT 1;",
                         vec![json!(user_id)],
                     )
@@ -311,6 +330,10 @@ impl Store {
                     has_key: false,
                     expires_at: None,
                     emoji_mode: default_emoji,
+                    ip_whitelist: String::new(),
+                    renew_notify: true,
+                    quota_notify: true,
+                    renew_notified_at: None,
                     created_at: now,
                     updated_at: now,
                 });
@@ -327,7 +350,9 @@ impl Store {
             StoreBackend::D1(d1) => d1
                 .query(
                     "SELECT user_id, username, first_name, key_id, key_prefix, key_hash, plan,
-                            channel_joined, has_key, expires_at, emoji_mode, created_at, updated_at
+                            channel_joined, has_key, expires_at, emoji_mode,
+                            ip_whitelist, renew_notify, quota_notify, renew_notified_at,
+                            created_at, updated_at
                      FROM bot_users WHERE user_id = ? LIMIT 1;",
                     vec![json!(user_id)],
                 )
@@ -358,6 +383,181 @@ impl Store {
         Ok(())
     }
 
+    pub async fn set_ip_whitelist(&self, user_id: i64, ips: &str) -> Result<()> {
+        let now = unix_now();
+        let cleaned = ips.trim();
+        match &self.inner {
+            StoreBackend::D1(d1) => {
+                d1.query(
+                    "UPDATE bot_users SET ip_whitelist = ?, updated_at = ? WHERE user_id = ?;",
+                    vec![json!(cleaned), json!(now), json!(user_id)],
+                )
+                .await?;
+            }
+            StoreBackend::Memory(mem) => {
+                if let Some(mut u) = mem.users.get_mut(&user_id) {
+                    u.ip_whitelist = cleaned.to_string();
+                    u.updated_at = now;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn set_renew_notify(&self, user_id: i64, enabled: bool) -> Result<()> {
+        let now = unix_now();
+        match &self.inner {
+            StoreBackend::D1(d1) => {
+                d1.query(
+                    "UPDATE bot_users SET renew_notify = ?, updated_at = ? WHERE user_id = ?;",
+                    vec![json!(if enabled { 1 } else { 0 }), json!(now), json!(user_id)],
+                )
+                .await?;
+            }
+            StoreBackend::Memory(mem) => {
+                if let Some(mut u) = mem.users.get_mut(&user_id) {
+                    u.renew_notify = enabled;
+                    u.updated_at = now;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn set_quota_notify(&self, user_id: i64, enabled: bool) -> Result<()> {
+        let now = unix_now();
+        match &self.inner {
+            StoreBackend::D1(d1) => {
+                d1.query(
+                    "UPDATE bot_users SET quota_notify = ?, updated_at = ? WHERE user_id = ?;",
+                    vec![json!(if enabled { 1 } else { 0 }), json!(now), json!(user_id)],
+                )
+                .await?;
+            }
+            StoreBackend::Memory(mem) => {
+                if let Some(mut u) = mem.users.get_mut(&user_id) {
+                    u.quota_notify = enabled;
+                    u.updated_at = now;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Renew a user's free plan for another 30 days and clear the pending reminder flag.
+    pub async fn renew_free_plan(&self, user_id: i64) -> Result<i64> {
+        let now = unix_now();
+        let new_exp = now + 30 * 86_400;
+        let existing = self.get_user(user_id).await;
+        match &self.inner {
+            StoreBackend::D1(d1) => {
+                d1.query(
+                    "UPDATE bot_users SET expires_at = ?, renew_notified_at = NULL, updated_at = ?
+                     WHERE user_id = ?;",
+                    vec![json!(new_exp), json!(now), json!(user_id)],
+                )
+                .await?;
+                if let Some(u) = existing {
+                    if !u.key_hash.is_empty() {
+                        let _ = d1
+                            .query(
+                                "UPDATE api_keys SET status = 'active' WHERE key_hash = ?;",
+                                vec![json!(u.key_hash)],
+                            )
+                            .await;
+                    }
+                }
+            }
+            StoreBackend::Memory(mem) => {
+                let mut kh = String::new();
+                if let Some(mut u) = mem.users.get_mut(&user_id) {
+                    u.expires_at = Some(new_exp);
+                    u.renew_notified_at = None;
+                    u.updated_at = now;
+                    kh = u.key_hash.clone();
+                }
+                if !kh.is_empty() {
+                    if let Some(mut k) = mem.keys.get_mut(&kh) {
+                        k.status = "active".to_string();
+                    }
+                }
+            }
+        }
+        Ok(new_exp)
+    }
+
+    /// Return users with `renew_notify = 1` whose free cycle expired and haven't been notified yet.
+    pub async fn due_renewal_reminders(&self) -> Vec<i64> {
+        let now = unix_now();
+        match &self.inner {
+            StoreBackend::D1(d1) => d1
+                .query(
+                    "SELECT user_id FROM bot_users
+                     WHERE renew_notify = 1
+                       AND has_key = 1
+                       AND plan = 'free'
+                       AND expires_at IS NOT NULL
+                       AND expires_at <= ?
+                       AND (renew_notified_at IS NULL OR renew_notified_at < expires_at)
+                     LIMIT 50;",
+                    vec![json!(now)],
+                )
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r.get("user_id").and_then(Value::as_i64))
+                .collect(),
+            StoreBackend::Memory(mem) => mem
+                .users
+                .iter()
+                .filter(|u| {
+                    u.renew_notify
+                        && u.has_key
+                        && u.plan == "free"
+                        && u.expires_at.is_some_and(|e| e <= now)
+                        && u.renew_notified_at
+                            .is_none_or(|n| u.expires_at.is_some_and(|e| n < e))
+                })
+                .map(|u| u.user_id)
+                .collect(),
+        }
+    }
+
+    pub async fn mark_renew_notified(&self, user_id: i64) {
+        let now = unix_now();
+        match &self.inner {
+            StoreBackend::D1(d1) => {
+                let _ = d1
+                    .query(
+                        "UPDATE bot_users SET renew_notified_at = ? WHERE user_id = ?;",
+                        vec![json!(now), json!(user_id)],
+                    )
+                    .await;
+            }
+            StoreBackend::Memory(mem) => {
+                if let Some(mut u) = mem.users.get_mut(&user_id) {
+                    u.renew_notified_at = Some(now);
+                }
+            }
+        }
+    }
+
+    pub async fn total_requests_aggregate(&self) -> u64 {
+        match &self.inner {
+            StoreBackend::D1(d1) => d1
+                .query(
+                    "SELECT COALESCE(SUM(request_count), 0) AS reqs FROM api_keys;",
+                    vec![],
+                )
+                .await
+                .ok()
+                .and_then(|rows| rows.first().map(|r| as_u64(r, "reqs")))
+                .unwrap_or(0),
+            StoreBackend::Memory(mem) => mem.keys.iter().map(|k| k.request_count).sum(),
+        }
+    }
+
+    #[allow(dead_code)]
     pub async fn set_emoji_mode(&self, user_id: i64, mode: EmojiMode) -> Result<()> {
         let now = unix_now();
         match &self.inner {
@@ -440,14 +640,17 @@ impl Store {
                     .get_key_by_hash(&gen.key_hash)
                     .await
                     .ok_or_else(|| anyhow!("failed to fetch newly created API key"))?;
+                let exp = now + 30 * 86_400;
                 d1.query(
-                    "UPDATE bot_users SET key_id = ?, key_prefix = ?, key_hash = ?, plan = ?, has_key = 1, updated_at = ?
+                    "UPDATE bot_users SET key_id = ?, key_prefix = ?, key_hash = ?, plan = ?, has_key = 1,
+                       expires_at = COALESCE(expires_at, ?), updated_at = ?
                      WHERE user_id = ?;",
                     vec![
                         json!(rec.id),
                         json!(gen.key_prefix),
                         json!(gen.key_hash),
                         json!(plan.id),
+                        json!(exp),
                         json!(now),
                         json!(user_id),
                     ],
@@ -775,6 +978,10 @@ fn parse_user_row(v: &Value) -> Option<BotUserRecord> {
         has_key: as_i64(v, "has_key") != 0,
         expires_at: v.get("expires_at").and_then(Value::as_i64),
         emoji_mode: EmojiMode::parse(&as_str(v, "emoji_mode")),
+        ip_whitelist: as_str(v, "ip_whitelist"),
+        renew_notify: v.get("renew_notify").and_then(Value::as_i64).unwrap_or(1) != 0,
+        quota_notify: v.get("quota_notify").and_then(Value::as_i64).unwrap_or(1) != 0,
+        renew_notified_at: v.get("renew_notified_at").and_then(Value::as_i64),
         created_at: as_i64(v, "created_at"),
         updated_at: as_i64(v, "updated_at"),
     })

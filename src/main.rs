@@ -10,8 +10,10 @@ mod ui;
 use crate::bot_api::{BotApi, BotCommandSpec};
 use crate::config::AppConfig;
 use crate::d1::Store;
-use crate::handlers::{handle_callback, handle_message, AppState};
+use crate::handlers::{handle_callback, handle_guest_message, handle_message, AppState};
 use crate::health::{serve_health, HealthProbe};
+use crate::ui::emoji::EmojiCtx;
+use crate::ui::rich::build_renewal_reminder_card;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -46,10 +48,12 @@ async fn main() -> anyhow::Result<()> {
             BotCommandSpec { command: "start", description: "Home & quick onboarding" },
             BotCommandSpec { command: "key", description: "View, rotate or revoke API key" },
             BotCommandSpec { command: "plan", description: "Current plan & live quota" },
+            BotCommandSpec { command: "renew", description: "Renew monthly free plan" },
             BotCommandSpec { command: "plans", description: "Compare tiers & pricing" },
             BotCommandSpec { command: "docs", description: "cURL, Rust & Python quickstart" },
-            BotCommandSpec { command: "status", description: "Live Velox edge health" },
-            BotCommandSpec { command: "settings", description: "Emoji & security preferences" },
+            BotCommandSpec { command: "status", description: "Service ping, RAM & requests" },
+            BotCommandSpec { command: "settings", description: "IP whitelist & alerts" },
+            BotCommandSpec { command: "setip", description: "Configure IP whitelist" },
             BotCommandSpec { command: "help", description: "All bot commands" },
         ])
         .await;
@@ -67,6 +71,22 @@ async fn main() -> anyhow::Result<()> {
         store,
         health,
         bot: bot.clone(),
+    });
+
+    // Hourly background job sending monthly Free-plan renewal reminders (for users with renew_notify=ON).
+    let rem_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let due = rem_state.store.due_renewal_reminders().await;
+            for uid in due {
+                let ctx = EmojiCtx::new(rem_state.cfg.default_emoji_mode.should_use_premium(true));
+                let card = build_renewal_reminder_card(ctx);
+                rem_state.bot.send_card(uid, None, &card).await;
+                rem_state.store.mark_renew_notified(uid).await;
+            }
+        }
     });
 
     let mut offset: i64 = 0;
@@ -106,6 +126,11 @@ async fn main() -> anyhow::Result<()> {
                                 let st = Arc::clone(&state);
                                 tokio::spawn(async move {
                                     handle_message(st, msg).await;
+                                });
+                            } else if let Some(gmsg) = upd.guest_message {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    handle_guest_message(st, gmsg).await;
                                 });
                             } else if let Some(cq) = upd.callback_query {
                                 let st = Arc::clone(&state);

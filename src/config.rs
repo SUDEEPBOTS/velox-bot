@@ -27,6 +27,7 @@ impl EmojiMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::Auto => "Auto (Adaptive)",

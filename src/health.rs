@@ -104,6 +104,16 @@ impl HealthProbe {
     }
 }
 
+pub fn process_ram_mb() -> u64 {
+    // Linux `/proc/self/statm` field 2 is resident pages (usually 4 KiB).
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/statm") {
+        if let Some(rss_pages) = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            return (rss_pages * 4096) / (1024 * 1024);
+        }
+    }
+    0
+}
+
 pub async fn serve_health(port: u16, started_at: Instant, d1_connected: bool) -> anyhow::Result<()> {
     let app = Router::new().route(
         "/health",

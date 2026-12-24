@@ -155,6 +155,8 @@ pub struct TgMessage {
     pub from: Option<TgUser>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub guest_query_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -170,6 +172,7 @@ pub struct TgCallbackQuery {
 pub struct TgUpdate {
     pub update_id: i64,
     pub message: Option<TgMessage>,
+    pub guest_message: Option<TgMessage>,
     pub callback_query: Option<TgCallbackQuery>,
 }
 
@@ -248,7 +251,7 @@ impl BotApi {
                 &json!({
                     "offset": offset,
                     "timeout": timeout,
-                    "allowed_updates": ["message", "callback_query"]
+                    "allowed_updates": ["message", "guest_message", "callback_query"]
                 }),
             )
             .await;
@@ -256,6 +259,95 @@ impl BotApi {
             return Err(anyhow::anyhow!("getUpdates failed: {desc}"));
         }
         Ok(serde_json::from_value(res)?)
+    }
+
+    /// Reply to a Ghost Mode mention (`guest_message`) in ANY group without being a member,
+    /// using Telegram Bot API 10.1+ `answerGuestQuery` + `InputRichMessageContent`.
+    pub async fn answer_guest_query(&self, guest_query_id: &str, title: &str, card: &RichCard) {
+        // 1. Try Rich Message with premium emojis
+        if self
+            .try_answer_guest_rich(
+                guest_query_id,
+                title,
+                &card.rich_html,
+                &card.buttons,
+                card.premium_used,
+            )
+            .await
+        {
+            return;
+        }
+        // 2. Retry Rich Message stripped of custom emojis
+        if card.premium_used {
+            let stripped = strip_tg_emoji_tags(&card.rich_html);
+            if self
+                .try_answer_guest_rich(guest_query_id, title, &stripped, &card.buttons, false)
+                .await
+            {
+                return;
+            }
+        }
+        // 3. Final HTML message fallback
+        let fb = strip_tg_emoji_tags(&card.fallback_html);
+        let mut result = json!({
+            "type": "article",
+            "id": format!("vg-{}", chrono::Utc::now().timestamp_millis()),
+            "title": title,
+            "input_message_content": {
+                "message_text": fb,
+                "parse_mode": "HTML",
+                "link_preview_options": { "is_disabled": true }
+            }
+        });
+        if !card.buttons.is_empty() {
+            result["reply_markup"] = encode_keyboard(&card.buttons, false);
+        }
+        let (ok, _, desc) = self
+            .call_raw(
+                "answerGuestQuery",
+                &json!({
+                    "guest_query_id": guest_query_id,
+                    "result": result
+                }),
+            )
+            .await;
+        if !ok {
+            warn!("answerGuestQuery fallback failed: {desc}");
+        }
+    }
+
+    async fn try_answer_guest_rich(
+        &self,
+        guest_query_id: &str,
+        title: &str,
+        rich_html: &str,
+        buttons: &Keyboard,
+        include_icons: bool,
+    ) -> bool {
+        let mut result = json!({
+            "type": "article",
+            "id": format!("vgr-{}", chrono::Utc::now().timestamp_millis()),
+            "title": title,
+            "input_message_content": {
+                "rich_message": { "html": rich_html }
+            }
+        });
+        if !buttons.is_empty() {
+            result["reply_markup"] = encode_keyboard(buttons, include_icons);
+        }
+        let (ok, _, desc) = self
+            .call_raw(
+                "answerGuestQuery",
+                &json!({
+                    "guest_query_id": guest_query_id,
+                    "result": result
+                }),
+            )
+            .await;
+        if !ok {
+            warn!("answerGuestQuery rich failed (icons={include_icons}): {desc}");
+        }
+        ok
     }
 
     pub async fn is_channel_member(&self, channel: &str, user_id: i64) -> bool {

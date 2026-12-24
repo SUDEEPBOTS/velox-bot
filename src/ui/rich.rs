@@ -5,7 +5,7 @@
 //! in-card `<tg-button>` elements, and every inline keyboard button.
 
 use crate::bot_api::{BtnStyle, RichButton, RichCard};
-use crate::config::{find_plan, AppConfig, EmojiMode, PlanSpec, PLANS};
+use crate::config::{find_plan, AppConfig, PlanSpec, PLANS};
 use crate::d1::{AdminStats, ApiKeyRecord, BotUserRecord};
 use crate::health::ApiHealth;
 use crate::ui::emoji::{escape_html, format_num, format_uptime, progress_bar, EmojiCtx};
@@ -221,6 +221,10 @@ pub fn build_key_card(
             RichButton::cb(ctx, Some("REFRESH"), "Rotate Key", "key:rotate", None),
             RichButton::cb(ctx, Some("SETTINGS"), "Settings", "panel:settings", None),
         ]);
+        buttons.push(vec![
+            RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
+            RichButton::cb(ctx, Some("DIAMOND"), "View Plan", "panel:plan", None),
+        ]);
     } else if active {
         buttons.push(vec![
             RichButton::cb(
@@ -240,8 +244,15 @@ pub fn build_key_card(
         ]);
         buttons.push(vec![
             RichButton::cb(ctx, Some("SETTINGS"), "Settings", "panel:settings", None),
-            RichButton::cb(ctx, Some("STATS"), "View Plan", "panel:plan", None),
+            RichButton::cb(ctx, Some("DIAMOND"), "View Plan", "panel:plan", None),
         ]);
+        buttons.push(vec![RichButton::cb(
+            ctx,
+            Some("BACK"),
+            "Back",
+            "panel:start",
+            None,
+        )]);
     } else {
         buttons.push(vec![RichButton::cb(
             ctx,
@@ -250,11 +261,11 @@ pub fn build_key_card(
             "key:claim",
             Some(BtnStyle::Primary),
         )]);
+        buttons.push(vec![
+            RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
+            RichButton::cb(ctx, Some("DIAMOND"), "View Plan", "panel:plan", None),
+        ]);
     }
-    buttons.push(vec![
-        RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
-        RichButton::cb(ctx, Some("DIAMOND"), "View Plan", "panel:plan", None),
-    ]);
 
     RichCard {
         rich_html,
@@ -332,19 +343,26 @@ pub fn build_plan_card(
         used = format_num(used),
     );
 
-    let buttons = vec![
-        vec![RichButton::cb(
+    let mut buttons = vec![vec![RichButton::cb(
+        ctx,
+        Some("FIRE"),
+        "Explore Plans",
+        "panel:plans",
+        Some(BtnStyle::Primary),
+    )]];
+    if plan.id == "free" {
+        buttons.push(vec![RichButton::cb(
             ctx,
-            Some("FIRE"),
-            "Explore Plans",
-            "panel:plans",
-            Some(BtnStyle::Primary),
-        )],
-        vec![
-            RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
-            RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:plan", None),
-        ],
-    ];
+            Some("REFRESH"),
+            "Renew Free Plan",
+            "plan:renew",
+            Some(BtnStyle::Success),
+        )]);
+    }
+    buttons.push(vec![
+        RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
+        RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:plan", None),
+    ]);
 
     RichCard {
         rich_html,
@@ -455,7 +473,7 @@ pub fn build_plans_card(
 
     let buttons = vec![vec![
         RichButton::cb(ctx, Some("BACK"), "Back", "panel:plan", None),
-        RichButton::url(ctx, Some("CHAT"), "Contact Support", &cfg.support_url, Some(BtnStyle::Success)),
+        RichButton::url(ctx, Some("CHAT"), "Support", &cfg.support_url, Some(BtnStyle::Success)),
     ]];
 
     RichCard {
@@ -538,12 +556,12 @@ pub fn build_docs_card(ctx: EmojiCtx, cfg: &AppConfig) -> RichCard {
     }
 }
 
-/// Clean Edge Status card probing `velox.yukiapi.site/health`.
+/// Clean public Status card — zero backend internals exposed.
 pub fn build_status_card(
     ctx: EmojiCtx,
-    cfg: &AppConfig,
     health: &ApiHealth,
-    d1_connected: bool,
+    ram_mb: u64,
+    total_requests: u64,
 ) -> RichCard {
     let badge = if health.online {
         format!("<mark>{} Online</mark>", ctx.icon("VERIFIED"))
@@ -551,54 +569,33 @@ pub fn build_status_card(
         format!("<mark>{} Degraded</mark>", ctx.icon("WARN"))
     };
     let rich_html = format!(
-        "<h3>{ping} Edge Status</h3>\
-         <p>{badge} · {api}</p>\
+        "<h3>{ping} Service Status</h3>\
+         <p>{badge}</p>\
          <table bordered compact>\
-           <tr><td>{bolt} Latency</td><td>{lat} ms</td></tr>\
-           <tr><td>{cpu} Engine</td><td>{eng}</td></tr>\
-           <tr><td>{gear} Runtime</td><td>{rt}</td></tr>\
+           <tr><td>{bolt} Ping</td><td>{lat} ms</td></tr>\
            <tr><td>{timer} Uptime</td><td>{up}</td></tr>\
-           <tr><td>{lock} Cipher</td><td>{ciph}</td></tr>\
-           <tr><td>{search} Search Cache</td><td>{sc} entries</td></tr>\
-           <tr><td>{bcast} Resolve Cache</td><td>{rc} entries</td></tr>\
-           <tr><td>{db_i} Keys DB</td><td>{db}</td></tr>\
+           <tr><td>{cpu} RAM Usage</td><td>{ram_mb} MB</td></tr>\
+           <tr><td>{stats} Total Requests</td><td>{reqs}</td></tr>\
          </table>",
         ping = ctx.icon("PING"),
         bolt = ctx.icon("BOLT"),
-        cpu = ctx.icon("CPU"),
-        gear = ctx.icon("GEAR"),
         timer = ctx.icon("TIMER"),
-        lock = ctx.icon("LOCK"),
-        search = ctx.icon("SEARCH"),
-        bcast = ctx.icon("BROADCAST"),
-        db_i = ctx.icon("DB"),
-        api = escape_html(&cfg.api_base_url),
+        cpu = ctx.icon("CPU"),
+        stats = ctx.icon("STATS"),
         lat = health.latency_ms,
-        eng = if health.engine.is_empty() {
-            "edge"
-        } else {
-            &health.engine
-        },
-        rt = if health.runtime.is_empty() {
-            "http2"
-        } else {
-            &health.runtime
-        },
         up = format_uptime(health.uptime_sec),
-        ciph = if health.cipher_ready {
-            "Ready"
-        } else {
-            "Standby"
-        },
-        sc = format_num(health.search_cache_entries),
-        rc = format_num(health.resolve_cache_entries),
-        db = if d1_connected { "Connected" } else { "In-Memory" },
+        reqs = format_num(total_requests),
     );
     let fallback_html = format!(
-        "{ping} <b>Edge Status</b>\nLatency: {} ms\nUptime: {}",
-        health.latency_ms,
-        format_uptime(health.uptime_sec),
+        "{ping} <b>Service Status</b>\n\
+         Ping: {lat} ms\n\
+         Uptime: {up}\n\
+         RAM: {ram_mb} MB\n\
+         Total Requests: {reqs}",
         ping = ctx.icon("PING"),
+        lat = health.latency_ms,
+        up = format_uptime(health.uptime_sec),
+        reqs = format_num(total_requests),
     );
     let buttons = vec![vec![
         RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:status", Some(BtnStyle::Primary)),
@@ -612,42 +609,233 @@ pub fn build_status_card(
     }
 }
 
-pub fn build_settings_card(ctx: EmojiCtx, mode: EmojiMode) -> RichCard {
+/// Developer Settings — IP whitelist, monthly free-plan renewal alerts (default ON),
+/// quota alerts (default ON), and quick renewal.
+pub fn build_settings_card(ctx: EmojiCtx, user: &BotUserRecord) -> RichCard {
+    let ip_disp = if user.ip_whitelist.trim().is_empty() {
+        "Any IP".to_string()
+    } else {
+        escape_html(&user.ip_whitelist)
+    };
+    let renew_lbl = if user.renew_notify { "ON" } else { "OFF" };
+    let quota_lbl = if user.quota_notify { "ON" } else { "OFF" };
     let rich_html = format!(
-        "<h3>{set} Settings</h3>\
+        "<h3>{set} Developer Settings</h3>\
          <table bordered compact>\
-           <tr><td>{sparkles} Emoji Display</td><td>{mode_lbl}</td></tr>\
+           <tr><td>{shield} IP Whitelist</td><td>{ip_disp}</td></tr>\
+           <tr><td>{loop_i} Renewal Alerts</td><td>{renew_lbl}</td></tr>\
+           <tr><td>{stats} Quota Alerts (80%)</td><td>{quota_lbl}</td></tr>\
            <tr><td>{lock} Key Storage</td><td>SHA-256 Hash</td></tr>\
-           <tr><td>{key} Auth Header</td><td>Bearer vx_live_...</td></tr>\
-         </table>",
+         </table>\
+         <footer>{info} Update IPs anytime with <code>/setip 1.2.3.4</code> or <code>/setip clear</code>. Monthly free-plan renewal alerts are ON by default.</footer>",
         set = ctx.icon("SETTINGS"),
-        sparkles = ctx.icon("SPARKLES"),
+        shield = ctx.icon("SHIELD"),
+        loop_i = ctx.icon("LOOP"),
+        stats = ctx.icon("STATS"),
         lock = ctx.icon("LOCK"),
-        key = ctx.icon("KEY"),
-        mode_lbl = mode.label(),
+        info = ctx.icon("INFO"),
     );
     let fallback_html = format!(
-        "{set} <b>Settings</b>\nEmoji Display: {mode_lbl}",
+        "{set} <b>Developer Settings</b>\n\
+         IP Whitelist: {ip_disp}\n\
+         Renewal Alerts: {renew_lbl}\n\
+         Quota Alerts: {quota_lbl}",
         set = ctx.icon("SETTINGS"),
-        mode_lbl = mode.label(),
     );
-    let buttons = vec![
-        vec![RichButton::cb(
-            ctx,
-            Some("SPARKLES"),
-            format!("Emojis: {}", mode.label()),
-            "settings:emoji:cycle",
-            Some(BtnStyle::Primary),
-        )],
+    let mut buttons = vec![
         vec![
-            RichButton::cb(ctx, Some("KEY"), "API Key", "panel:key", None),
-            RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
+            RichButton::cb(
+                ctx,
+                Some("LOOP"),
+                format!("Renewal Alerts: {renew_lbl}"),
+                "settings:renew:toggle",
+                if user.renew_notify {
+                    Some(BtnStyle::Success)
+                } else {
+                    None
+                },
+            ),
+            RichButton::cb(
+                ctx,
+                Some("STATS"),
+                format!("Quota Alerts: {quota_lbl}"),
+                "settings:quota:toggle",
+                if user.quota_notify {
+                    Some(BtnStyle::Success)
+                } else {
+                    None
+                },
+            ),
+        ],
+        vec![
+            RichButton::cb(
+                ctx,
+                Some("REFRESH"),
+                "Renew Free Plan",
+                "plan:renew",
+                Some(BtnStyle::Primary),
+            ),
+            RichButton::cb(ctx, Some("SHIELD"), "IP Guide", "settings:ip:guide", None),
         ],
     ];
+    if !user.ip_whitelist.trim().is_empty() {
+        buttons.push(vec![RichButton::cb(
+            ctx,
+            Some("TRASH"),
+            "Clear IP Whitelist",
+            "settings:ip:clear",
+            Some(BtnStyle::Danger),
+        )]);
+    }
+    buttons.push(vec![
+        RichButton::cb(ctx, Some("KEY"), "API Key", "panel:key", None),
+        RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
+    ]);
     RichCard {
         rich_html,
         fallback_html,
         buttons,
+        premium_used: ctx.premium,
+    }
+}
+
+/// Ghost Mode welcome/quick-help card returned when someone mentions `@Apiveloxbot`
+/// in any Telegram group (even without adding the bot!).
+pub fn build_guest_card(ctx: EmojiCtx, cfg: &AppConfig, query: &str, health: &ApiHealth, ram_mb: u64, total_requests: u64) -> RichCard {
+    let q = query.trim().to_ascii_lowercase();
+    let bot_url = format!("https://t.me/{}", cfg.bot_username);
+
+    if q.contains("doc") || q.contains("code") || q.contains("sdk") || q.contains("curl") || q.contains("rust") || q.contains("python") || q.contains("node") || q.contains("js") {
+        let base = escape_html(&cfg.api_base_url);
+        let rich_html = format!(
+            "<h3>{box_i} {name} Quickstart</h3>\
+             <ul>\
+               <li>Base URL: <code>{base}</code></li>\
+               <li>Auth: <code>Authorization: Bearer $VELOX_API_KEY</code></li>\
+               <li>Endpoints: <code>/api/search</code>, <code>/api/resolve</code>, <code>/api/stream</code>, <code>/api/me</code></li>\
+             </ul>\
+             <pre><code class=\"language-bash\">curl -H \"Authorization: Bearer $VELOX_API_KEY\" \"{base}/api/search?q=espresso\"</code></pre>",
+            box_i = ctx.icon("BOX"),
+            name = escape_html(&cfg.bot_name),
+        );
+        let fallback_html = format!(
+            "{box_i} <b>{name} Quickstart</b>\nBase: <code>{base}</code>\nAuth: <code>Authorization: Bearer $VELOX_API_KEY</code>",
+            box_i = ctx.icon("BOX"),
+            name = escape_html(&cfg.bot_name),
+        );
+        return RichCard {
+            rich_html,
+            fallback_html,
+            buttons: vec![vec![
+                RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), Some(BtnStyle::Primary)),
+                RichButton::url(ctx, Some("BOX"), "Rust SDK", &cfg.docs_url, None),
+            ]],
+            premium_used: ctx.premium,
+        };
+    }
+
+    if q.contains("plan") || q.contains("price") || q.contains("pricing") || q.contains("quota") {
+        let mut rows = String::new();
+        for p in PLANS.iter().filter(|p| p.id != "custom") {
+            rows.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                p.name,
+                format_num(p.rpm),
+                format_num(p.rpd),
+                if p.id == "free" { "Free" } else { p.price_inr },
+            ));
+        }
+        let rich_html = format!(
+            "<h3>{diamond} {name} Plans</h3>\
+             <table bordered compact>\
+               <tr><th>Plan</th><th>RPM</th><th>RPD</th><th>Price</th></tr>\
+               {rows}\
+             </table>",
+            diamond = ctx.icon("DIAMOND"),
+            name = escape_html(&cfg.bot_name),
+        );
+        let fallback_html = format!(
+            "{diamond} <b>{name} Plans</b>\nFree: 20 RPM / 750 RPD\nStarter: 75 RPM / 10k RPD (₹149)\nPro: 150 RPM / 25k RPD (₹298)\nUltra: 600 RPM / 150k RPD (₹798)",
+            diamond = ctx.icon("DIAMOND"),
+            name = escape_html(&cfg.bot_name),
+        );
+        return RichCard {
+            rich_html,
+            fallback_html,
+            buttons: vec![vec![
+                RichButton::url(ctx, Some("DIAMOND"), "Explore Plans", format!("{bot_url}?start=plans"), Some(BtnStyle::Primary)),
+                RichButton::url(ctx, Some("CHAT"), "Support", &cfg.support_url, None),
+            ]],
+            premium_used: ctx.premium,
+        };
+    }
+
+    if q.contains("status") || q.contains("ping") || q.contains("up") {
+        let mut c = build_status_card(ctx, health, ram_mb, total_requests);
+        c.buttons = vec![vec![RichButton::url(
+            ctx,
+            Some("KEY"),
+            "Open Bot",
+            format!("{bot_url}?start=status"),
+            Some(BtnStyle::Primary),
+        )]];
+        return c;
+    }
+
+    // Default Ghost Mode welcome (bare `@Apiveloxbot`, `hi`, `hello`, `key`, etc.)
+    let greeting = if q.is_empty() || q == "hi" || q == "hello" || q == "hey" || q == "hii" || q == "start" {
+        "Hey! Welcome to"
+    } else {
+        "Welcome to"
+    };
+    let rich_html = format!(
+        "<h3>{bolt} {greeting} {name}</h3>\
+         <p>Fast media search &amp; direct audio/video streaming API. Open a private chat to grab your free API key, explore plans, or read docs.</p>",
+        bolt = ctx.icon("BOLT"),
+        name = escape_html(&cfg.bot_name),
+    );
+    let fallback_html = format!(
+        "{bolt} <b>{greeting} {name}</b>\nOpen the bot in DM to get your free API key and explore plans.",
+        bolt = ctx.icon("BOLT"),
+        name = escape_html(&cfg.bot_name),
+    );
+    RichCard {
+        rich_html,
+        fallback_html,
+        buttons: vec![
+            vec![
+                RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), Some(BtnStyle::Primary)),
+                RichButton::url(ctx, Some("DIAMOND"), "Plans", format!("{bot_url}?start=plans"), None),
+            ],
+            vec![
+                RichButton::url(ctx, Some("BOX"), "Docs", format!("{bot_url}?start=docs"), None),
+                RichButton::url(ctx, Some("PING"), "Status", format!("{bot_url}?start=status"), None),
+            ],
+        ],
+        premium_used: ctx.premium,
+    }
+}
+
+/// Monthly free-plan renewal reminder card pushed automatically when a cycle expires.
+pub fn build_renewal_reminder_card(ctx: EmojiCtx) -> RichCard {
+    let rich_html = format!(
+        "<h3>{loop_i} Monthly Free Plan Renewal</h3>\
+         <p>Your 30-day Free plan cycle has ended. Tap below to renew instantly for another 30 days at no cost.</p>\
+         <footer>{info} You can turn off these reminders anytime in /settings.</footer>",
+        loop_i = ctx.icon("LOOP"),
+        info = ctx.icon("INFO"),
+    );
+    let fallback_html = format!(
+        "{loop_i} <b>Monthly Free Plan Renewal</b>\nTap Renew Free Plan to continue for another 30 days.",
+        loop_i = ctx.icon("LOOP"),
+    );
+    RichCard {
+        rich_html,
+        fallback_html,
+        buttons: vec![vec![
+            RichButton::cb(ctx, Some("REFRESH"), "Renew Free Plan", "plan:renew", Some(BtnStyle::Success)),
+            RichButton::cb(ctx, Some("SETTINGS"), "Settings", "panel:settings", None),
+        ]],
         premium_used: ctx.premium,
     }
 }

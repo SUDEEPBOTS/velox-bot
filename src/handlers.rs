@@ -3,12 +3,12 @@
 use crate::bot_api::{BotApi, BtnStyle, RichButton, RichCard, TgCallbackQuery, TgMessage};
 use crate::config::{find_plan, AppConfig};
 use crate::d1::{BotUserRecord, Store};
-use crate::health::HealthProbe;
+use crate::health::{process_ram_mb, HealthProbe};
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
-    build_admin_card, build_docs_card, build_help_card, build_key_card, build_plan_card,
-    build_plans_card, build_revoke_confirm_card, build_settings_card, build_start_card,
-    build_status_card,
+    build_admin_card, build_docs_card, build_guest_card, build_help_card, build_key_card,
+    build_plan_card, build_plans_card, build_revoke_confirm_card, build_settings_card,
+    build_start_card, build_status_card,
 };
 use std::sync::Arc;
 use tracing::info;
@@ -48,6 +48,10 @@ async fn load_user_and_ctx(
             has_key: false,
             expires_at: None,
             emoji_mode: state.cfg.default_emoji_mode,
+            ip_whitelist: String::new(),
+            renew_notify: true,
+            quota_notify: true,
+            renew_notified_at: None,
             created_at: 0,
             updated_at: 0,
         });
@@ -69,26 +73,91 @@ async fn load_user_and_ctx(
     (user, ctx)
 }
 
+/// Strip `@BotUsername` from a mention message and return the trailing query if mentioned.
+fn extract_bot_mention_query(text: &str, bot_username: &str) -> Option<String> {
+    let needle = format!("@{}", bot_username.trim_start_matches('@').to_ascii_lowercase());
+    let low = text.to_ascii_lowercase();
+    let idx = low.find(&needle)?;
+    let before = &text[..idx];
+    let after = &text[idx + needle.len()..];
+    let combined = format!("{before} {after}").trim().to_string();
+    Some(combined)
+}
+
+/// Handle Telegram Bot API 10.1+ Ghost Mode (`guest_message`) from any chat without being a member.
+pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
+    let Some(qid) = msg.guest_query_id.clone() else {
+        return;
+    };
+    let text = msg.text.unwrap_or_default();
+    let query = extract_bot_mention_query(&text, &state.cfg.bot_username)
+        .unwrap_or_else(|| text.trim().to_string());
+    let tg_prem = msg.from.as_ref().is_some_and(|u| u.is_premium);
+    let ctx = EmojiCtx::new(state.cfg.default_emoji_mode.should_use_premium(tg_prem));
+    let h = state.health.fetch(false).await;
+    let ram = process_ram_mb();
+    let total_reqs = state.store.total_requests_aggregate().await;
+    let card = build_guest_card(ctx, &state.cfg, &query, &h, ram, total_reqs);
+    info!("GUEST user={:?} q={:?}", msg.from.as_ref().map(|u| u.id), query);
+    state.bot.answer_guest_query(&qid, &state.cfg.bot_name, &card).await;
+}
+
 pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
     let Some(from) = msg.from else { return };
     if from.is_bot {
         return;
     }
     let text = msg.text.unwrap_or_default();
-    let Some((cmd, args)) = parse_command(&text) else {
-        return;
-    };
     let chat_id = msg.chat.id;
+    let is_group = msg.chat.r#type == "group" || msg.chat.r#type == "supergroup";
     let uname = from.username.as_deref().unwrap_or("");
     let (user, ctx) = load_user_and_ctx(&state, from.id, uname, &from.first_name, from.is_premium).await;
+
+    let Some((cmd, args)) = parse_command(&text) else {
+        // Respond to `@Apiveloxbot` mentions in groups (even plain hi / docs / bare username).
+        if is_group {
+            if let Some(q) = extract_bot_mention_query(&text, &state.cfg.bot_username) {
+                let h = state.health.fetch(false).await;
+                let ram = process_ram_mb();
+                let total_reqs = state.store.total_requests_aggregate().await;
+                let card = build_guest_card(ctx, &state.cfg, &q, &h, ram, total_reqs);
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+            }
+        }
+        return;
+    };
 
     info!("CMD user={} cmd=/{}", from.id, cmd);
 
     match cmd.as_str() {
         "start" => {
-            let h = state.health.fetch(false).await;
-            let card = build_start_card(ctx, &state.cfg, &user, &h, is_owner(&state.cfg, from.id));
-            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+            let arg = args.trim().to_ascii_lowercase();
+            match arg.as_str() {
+                "key" | "apikey" => {
+                    let k = state.store.get_key_by_hash(&user.key_hash).await;
+                    let card = build_key_card(ctx, &user, k.as_ref(), None);
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+                "plans" | "pricing" => {
+                    let card = build_plans_card(ctx, &state.cfg, &user.plan, "pro");
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+                "docs" | "quickstart" => {
+                    let card = build_docs_card(ctx, &state.cfg);
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+                "status" => {
+                    let h = state.health.fetch(true).await;
+                    let total_reqs = state.store.total_requests_aggregate().await;
+                    let card = build_status_card(ctx, &h, process_ram_mb(), total_reqs);
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+                _ => {
+                    let h = state.health.fetch(false).await;
+                    let card = build_start_card(ctx, &state.cfg, &user, &h, is_owner(&state.cfg, from.id));
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+            }
         }
         "key" | "apikey" => {
             let k = state.store.get_key_by_hash(&user.key_hash).await;
@@ -98,6 +167,66 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
         "plan" | "usage" | "quota" => {
             let k = state.store.get_key_by_hash(&user.key_hash).await;
             let card = build_plan_card(ctx, &user, k.as_ref());
+            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+        }
+        "renew" => {
+            if user.plan != "free" {
+                let card = simple_card(
+                    ctx,
+                    "INFO",
+                    "Paid Plan Active",
+                    "Monthly self-renewal applies only to the Free plan. Contact Support to extend paid plans.",
+                );
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                return;
+            }
+            match state.store.renew_free_plan(from.id).await {
+                Ok(_) => {
+                    let card = simple_card(
+                        ctx,
+                        "VERIFIED",
+                        "Free Plan Renewed",
+                        "Your Free plan has been renewed for another 30 days. Renewal alerts remain active.",
+                    );
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+                Err(e) => {
+                    let card = simple_card(
+                        ctx,
+                        "CLOSE",
+                        "Renewal Failed",
+                        &format!("<code>{}</code>", escape_html(&e.to_string())),
+                    );
+                    state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                }
+            }
+        }
+        "setip" => {
+            let raw = args.trim();
+            if raw.is_empty() {
+                let cur = if user.ip_whitelist.is_empty() {
+                    "Any IP".to_string()
+                } else {
+                    escape_html(&user.ip_whitelist)
+                };
+                let card = simple_card(
+                    ctx,
+                    "SHIELD",
+                    "IP Whitelist",
+                    &format!("Current: <code>{cur}</code><br/>Usage: <code>/setip 1.2.3.4, 5.6.7.8</code> or <code>/setip clear</code>"),
+                );
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                return;
+            }
+            let val = if raw.eq_ignore_ascii_case("clear") || raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                ""
+            } else {
+                raw
+            };
+            let _ = state.store.set_ip_whitelist(from.id, val).await;
+            let mut updated = user.clone();
+            updated.ip_whitelist = val.to_string();
+            let card = build_settings_card(ctx, &updated);
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         "plans" | "pricing" | "buy" => {
@@ -110,11 +239,12 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
         }
         "status" | "ping" => {
             let h = state.health.fetch(true).await;
-            let card = build_status_card(ctx, &state.cfg, &h, state.store.is_d1());
+            let total_reqs = state.store.total_requests_aggregate().await;
+            let card = build_status_card(ctx, &h, process_ram_mb(), total_reqs);
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         "settings" => {
-            let card = build_settings_card(ctx, user.emoji_mode);
+            let card = build_settings_card(ctx, &user);
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         "help" => {
@@ -285,14 +415,88 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
             state.bot.edit_card(chat_id, mid, &card).await;
         }
         "panel:status" => {
-            state.bot.answer_callback(&cq.id, Some("Refreshing edge probe..."), false).await;
+            state.bot.answer_callback(&cq.id, Some("Refreshing..."), false).await;
             let h = state.health.fetch(true).await;
-            let card = build_status_card(ctx, &state.cfg, &h, state.store.is_d1());
+            let total_reqs = state.store.total_requests_aggregate().await;
+            let card = build_status_card(ctx, &h, process_ram_mb(), total_reqs);
             state.bot.edit_card(chat_id, mid, &card).await;
         }
         "panel:settings" => {
             state.bot.answer_callback(&cq.id, None, false).await;
-            let card = build_settings_card(ctx, user.emoji_mode);
+            let card = build_settings_card(ctx, &user);
+            state.bot.edit_card(chat_id, mid, &card).await;
+        }
+        "plan:renew" => {
+            if user.plan != "free" {
+                state
+                    .bot
+                    .answer_callback(&cq.id, Some("Only the Free plan uses monthly self-renewal."), true)
+                    .await;
+                return;
+            }
+            match state.store.renew_free_plan(from.id).await {
+                Ok(exp) => {
+                    user.expires_at = Some(exp);
+                    state
+                        .bot
+                        .answer_callback(&cq.id, Some("Free plan renewed for 30 days!"), false)
+                        .await;
+                    let k = state.store.get_key_by_hash(&user.key_hash).await;
+                    let card = build_plan_card(ctx, &user, k.as_ref());
+                    state.bot.edit_card(chat_id, mid, &card).await;
+                }
+                Err(e) => {
+                    state
+                        .bot
+                        .answer_callback(&cq.id, Some(&format!("Error: {e}")), true)
+                        .await;
+                }
+            }
+        }
+        "settings:renew:toggle" => {
+            let next = !user.renew_notify;
+            let _ = state.store.set_renew_notify(from.id, next).await;
+            user.renew_notify = next;
+            state
+                .bot
+                .answer_callback(
+                    &cq.id,
+                    Some(if next { "Renewal alerts ON" } else { "Renewal alerts OFF" }),
+                    false,
+                )
+                .await;
+            let card = build_settings_card(ctx, &user);
+            state.bot.edit_card(chat_id, mid, &card).await;
+        }
+        "settings:quota:toggle" => {
+            let next = !user.quota_notify;
+            let _ = state.store.set_quota_notify(from.id, next).await;
+            user.quota_notify = next;
+            state
+                .bot
+                .answer_callback(
+                    &cq.id,
+                    Some(if next { "Quota alerts ON" } else { "Quota alerts OFF" }),
+                    false,
+                )
+                .await;
+            let card = build_settings_card(ctx, &user);
+            state.bot.edit_card(chat_id, mid, &card).await;
+        }
+        "settings:ip:guide" => {
+            state
+                .bot
+                .answer_callback(&cq.id, Some("Send /setip 1.2.3.4 in chat"), true)
+                .await;
+        }
+        "settings:ip:clear" => {
+            let _ = state.store.set_ip_whitelist(from.id, "").await;
+            user.ip_whitelist.clear();
+            state
+                .bot
+                .answer_callback(&cq.id, Some("IP whitelist cleared"), false)
+                .await;
+            let card = build_settings_card(ctx, &user);
             state.bot.edit_card(chat_id, mid, &card).await;
         }
         "panel:admin" => {
@@ -333,18 +537,6 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
                         .await;
                 }
             }
-        }
-        "settings:emoji:cycle" => {
-            let next = user.emoji_mode.next();
-            let _ = state.store.set_emoji_mode(from.id, next).await;
-            user.emoji_mode = next;
-            let new_ctx = EmojiCtx::new(next.should_use_premium(from.is_premium));
-            state
-                .bot
-                .answer_callback(&cq.id, Some(&format!("Emojis: {}", next.label())), false)
-                .await;
-            let card = build_settings_card(new_ctx, next);
-            state.bot.edit_card(chat_id, mid, &card).await;
         }
         "key:claim" | "key:rotate" => {
             if !state.cfg.force_sub_channel.is_empty() && !user.channel_joined {
@@ -475,5 +667,9 @@ mod tests {
             Some(("setplan".into(), "123 ultra 30"))
         );
         assert_eq!(parse_command("plain text"), None);
+        assert_eq!(extract_bot_mention_query("@Apiveloxbot", "Apiveloxbot"), Some("".into()));
+        assert_eq!(extract_bot_mention_query("@Apiveloxbot hi", "Apiveloxbot"), Some("hi".into()));
+        assert_eq!(extract_bot_mention_query("@apiveloxbot api docs", "Apiveloxbot"), Some("api docs".into()));
+        assert_eq!(extract_bot_mention_query("hello world", "Apiveloxbot"), None);
     }
 }
