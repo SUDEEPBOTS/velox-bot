@@ -87,7 +87,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
     match cmd.as_str() {
         "start" => {
             let h = state.health.fetch(false).await;
-            let card = build_start_card(ctx, &state.cfg, &user, &h);
+            let card = build_start_card(ctx, &state.cfg, &user, &h, is_owner(&state.cfg, from.id));
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         "key" | "apikey" => {
@@ -253,7 +253,7 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
         "panel:start" => {
             state.bot.answer_callback(&cq.id, None, false).await;
             let h = state.health.fetch(false).await;
-            let card = build_start_card(ctx, &state.cfg, &user, &h);
+            let card = build_start_card(ctx, &state.cfg, &user, &h, is_owner(&state.cfg, from.id));
             state.bot.edit_card(chat_id, mid, &card).await;
         }
         "panel:key" => {
@@ -308,6 +308,32 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
             let card = build_admin_card(ctx, &st);
             state.bot.edit_card(chat_id, mid, &card).await;
         }
+        "admin:mint:pro" => {
+            if !is_owner(&state.cfg, from.id) {
+                state
+                    .bot
+                    .answer_callback(&cq.id, Some("Owner only."), true)
+                    .await;
+                return;
+            }
+            let lbl = format!("owner-mint-{}", chrono::Utc::now().timestamp() % 100_000);
+            match state.store.create_standalone_key(&lbl, "pro", None, None).await {
+                Ok((gen, rec)) => {
+                    state
+                        .bot
+                        .answer_callback(&cq.id, Some("Pro key minted!"), false)
+                        .await;
+                    let card = build_key_card(ctx, &user, Some(&rec), Some(&gen.raw_key));
+                    state.bot.edit_card(chat_id, mid, &card).await;
+                }
+                Err(e) => {
+                    state
+                        .bot
+                        .answer_callback(&cq.id, Some(&format!("Error: {e}")), true)
+                        .await;
+                }
+            }
+        }
         "settings:emoji:cycle" => {
             let next = user.emoji_mode.next();
             let _ = state.store.set_emoji_mode(from.id, next).await;
@@ -336,7 +362,7 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
                         )
                         .await;
                     let h = state.health.fetch(false).await;
-                    let card = build_start_card(ctx, &state.cfg, &user, &h);
+                    let card = build_start_card(ctx, &state.cfg, &user, &h, is_owner(&state.cfg, from.id));
                     state.bot.edit_card(chat_id, mid, &card).await;
                     return;
                 }

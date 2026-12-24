@@ -175,6 +175,8 @@ pub struct AppConfig {
     pub cf_account_id: Option<String>,
     pub cf_d1_database_id: Option<String>,
     pub cf_api_token: Option<String>,
+    pub cf_auth_email: Option<String>,
+    pub cf_auth_key: Option<String>,
     pub port: u16,
 }
 
@@ -216,6 +218,8 @@ impl AppConfig {
             cf_account_id: opt_non_empty("CF_ACCOUNT_ID"),
             cf_d1_database_id: opt_non_empty("CF_D1_DATABASE_ID"),
             cf_api_token: opt_non_empty("CF_API_TOKEN"),
+            cf_auth_email: opt_non_empty("CF_AUTH_EMAIL"),
+            cf_auth_key: opt_non_empty("CF_AUTH_KEY"),
             port: opt_env("PORT", "8080").parse::<u16>().unwrap_or(8080),
         })
     }
@@ -223,7 +227,8 @@ impl AppConfig {
     pub fn d1_enabled(&self) -> bool {
         self.cf_account_id.is_some()
             && self.cf_d1_database_id.is_some()
-            && self.cf_api_token.is_some()
+            && (self.cf_api_token.is_some()
+                || (self.cf_auth_email.is_some() && self.cf_auth_key.is_some()))
     }
 }
 

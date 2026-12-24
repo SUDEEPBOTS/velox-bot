@@ -61,6 +61,7 @@ pub struct AdminStats {
     pub total_requests: u64,
     pub total_bot_users: u64,
     pub d1_connected: bool,
+    pub recent_keys: Vec<ApiKeyRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,10 +107,16 @@ enum StoreBackend {
 }
 
 #[derive(Clone)]
+enum CfAuth {
+    Bearer(String),
+    GlobalKey { email: String, key: String },
+}
+
+#[derive(Clone)]
 struct D1Client {
     http: Client,
     endpoint: String,
-    token: String,
+    auth: CfAuth,
 }
 
 #[derive(Clone, Default)]
@@ -136,13 +143,17 @@ struct D1QueryResult {
 
 impl D1Client {
     async fn query(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Value>> {
-        let resp = self
+        let mut req = self
             .http
             .post(&self.endpoint)
-            .bearer_auth(&self.token)
-            .json(&json!({ "sql": sql, "params": params }))
-            .send()
-            .await?;
+            .json(&json!({ "sql": sql, "params": params }));
+        req = match &self.auth {
+            CfAuth::Bearer(tok) => req.bearer_auth(tok),
+            CfAuth::GlobalKey { email, key } => req
+                .header("X-Auth-Email", email)
+                .header("X-Auth-Key", key),
+        };
+        let resp = req.send().await?;
         let status = resp.status();
         let body: D1Envelope = resp.json().await?;
         if !status.is_success() || !body.success {
@@ -162,7 +173,14 @@ impl Store {
         if cfg.d1_enabled() {
             let acct = cfg.cf_account_id.clone().unwrap();
             let db_id = cfg.cf_d1_database_id.clone().unwrap();
-            let token = cfg.cf_api_token.clone().unwrap();
+            let auth = if let Some(tok) = cfg.cf_api_token.clone() {
+                CfAuth::Bearer(tok)
+            } else {
+                CfAuth::GlobalKey {
+                    email: cfg.cf_auth_email.clone().unwrap(),
+                    key: cfg.cf_auth_key.clone().unwrap(),
+                }
+            };
             let http = Client::builder()
                 .timeout(std::time::Duration::from_secs(12))
                 .tcp_nodelay(true)
@@ -173,7 +191,7 @@ impl Store {
                 endpoint: format!(
                     "https://api.cloudflare.com/client/v4/accounts/{acct}/d1/database/{db_id}/query"
                 ),
-                token,
+                auth,
             };
             let store = Self {
                 inner: StoreBackend::D1(d1),
@@ -184,7 +202,7 @@ impl Store {
             }
             store
         } else {
-            warn!("CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_API_TOKEN not set — running in-memory store");
+            warn!("CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF auth not set — running in-memory store");
             Self {
                 inner: StoreBackend::Memory(MemStore {
                     next_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
@@ -677,12 +695,24 @@ impl Store {
                         st.total_bot_users = as_u64(r, "cnt");
                     }
                 }
+                if let Ok(rows) = d1
+                    .query(
+                        "SELECT id, key_hash, key_prefix, label, tier, rpm_limit, daily_limit,
+                                request_count, status, created_at, last_used_at
+                         FROM api_keys ORDER BY id DESC LIMIT 8;",
+                        vec![],
+                    )
+                    .await
+                {
+                    st.recent_keys = rows.iter().filter_map(parse_key_row).collect();
+                }
                 st
             }
             StoreBackend::Memory(mem) => {
                 let mut active = 0;
                 let mut revoked = 0;
                 let mut reqs = 0;
+                let mut recent: Vec<ApiKeyRecord> = Vec::new();
                 for k in mem.keys.iter() {
                     if k.status == "active" {
                         active += 1;
@@ -690,7 +720,10 @@ impl Store {
                         revoked += 1;
                     }
                     reqs += k.request_count;
+                    recent.push(k.clone());
                 }
+                recent.sort_by(|a, b| b.id.cmp(&a.id));
+                recent.truncate(8);
                 AdminStats {
                     total_keys: mem.keys.len() as u64,
                     active_keys: active,
@@ -698,6 +731,7 @@ impl Store {
                     total_requests: reqs,
                     total_bot_users: mem.users.len() as u64,
                     d1_connected: false,
+                    recent_keys: recent,
                 }
             }
         }
