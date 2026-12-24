@@ -178,6 +178,10 @@ pub struct AppConfig {
     pub cf_api_token: Option<String>,
     pub cf_auth_email: Option<String>,
     pub cf_auth_key: Option<String>,
+    pub cf_ai_model: String,
+    pub inception_api_key: Option<String>,
+    pub inception_url: String,
+    pub inception_model: String,
     pub port: u16,
 }
 
@@ -221,6 +225,13 @@ impl AppConfig {
             cf_api_token: opt_non_empty("CF_API_TOKEN"),
             cf_auth_email: opt_non_empty("CF_AUTH_EMAIL"),
             cf_auth_key: opt_non_empty("CF_AUTH_KEY"),
+            cf_ai_model: opt_env("CF_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct"),
+            inception_api_key: opt_non_empty("INCEPTION_API_KEY"),
+            inception_url: opt_env(
+                "INCEPTION_API_URL",
+                "https://api.inceptionlabs.ai/v1/chat/completions",
+            ),
+            inception_model: opt_env("INCEPTION_MODEL", "mercury-3"),
             port: opt_env("PORT", "8080").parse::<u16>().unwrap_or(8080),
         })
     }

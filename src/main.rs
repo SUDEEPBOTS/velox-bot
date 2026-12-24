@@ -1,5 +1,6 @@
 //! Velox API Bot entrypoint — Bot API 10.1 Rich Messages + direct Cloudflare D1 (`KEYS_DB`).
 
+mod ai;
 mod bot_api;
 mod config;
 mod d1;
@@ -7,6 +8,7 @@ mod handlers;
 mod health;
 mod ui;
 
+use crate::ai::AiEngine;
 use crate::bot_api::{BotApi, BotCommandSpec};
 use crate::config::AppConfig;
 use crate::d1::Store;
@@ -66,11 +68,14 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let ai = AiEngine::new(&cfg);
+    info!("AI engine enabled={}", ai.enabled());
     let state = Arc::new(AppState {
         cfg,
         store,
         health,
         bot: bot.clone(),
+        ai,
     });
 
     // Hourly background job sending monthly Free-plan renewal reminders (for users with renew_notify=ON).

@@ -157,6 +157,8 @@ pub struct TgMessage {
     pub text: Option<String>,
     #[serde(default)]
     pub guest_query_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_message: Option<Box<TgMessage>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -377,6 +379,34 @@ impl BotApi {
         )
     }
 
+    pub async fn copy_message(&self, chat_id: i64, from_chat_id: i64, message_id: i64) -> bool {
+        let (ok, _, _) = self
+            .call_raw(
+                "copyMessage",
+                &json!({
+                    "chat_id": chat_id,
+                    "from_chat_id": from_chat_id,
+                    "message_id": message_id,
+                }),
+            )
+            .await;
+        ok
+    }
+
+    pub async fn forward_message(&self, chat_id: i64, from_chat_id: i64, message_id: i64) -> bool {
+        let (ok, _, _) = self
+            .call_raw(
+                "forwardMessage",
+                &json!({
+                    "chat_id": chat_id,
+                    "from_chat_id": from_chat_id,
+                    "message_id": message_id,
+                }),
+            )
+            .await;
+        ok
+    }
+
     pub async fn answer_callback(
         &self,
         callback_query_id: &str,
@@ -393,14 +423,14 @@ impl BotApi {
         let _ = self.call_raw("answerCallbackQuery", &payload).await;
     }
 
-    pub async fn send_card(&self, chat_id: i64, reply_to: Option<i64>, card: &RichCard) {
+    pub async fn send_card(&self, chat_id: i64, reply_to: Option<i64>, card: &RichCard) -> bool {
         // 1. Try Bot API 10.1 sendRichMessage with premium emojis & button icons
         if self
             .try_send_rich(chat_id, reply_to, &card.rich_html, &card.buttons, card.premium_used)
             .await
             .is_ok()
         {
-            return;
+            return true;
         }
         // 2. Retry sendRichMessage with stripped <tg-emoji> / icon_custom_emoji_id
         if card.premium_used {
@@ -410,7 +440,7 @@ impl BotApi {
                 .await
                 .is_ok()
             {
-                return;
+                return true;
             }
         }
         // 3. Final graceful fallback to standard sendMessage HTML
@@ -431,6 +461,7 @@ impl BotApi {
         if !ok {
             warn!("sendMessage fallback failed: {desc}");
         }
+        ok
     }
 
     pub async fn edit_card(&self, chat_id: i64, message_id: i64, card: &RichCard) {

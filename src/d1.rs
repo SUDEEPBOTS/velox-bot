@@ -542,6 +542,19 @@ impl Store {
         }
     }
 
+    pub async fn get_all_bot_user_ids(&self) -> Vec<i64> {
+        match &self.inner {
+            StoreBackend::D1(d1) => d1
+                .query("SELECT user_id FROM bot_users ORDER BY user_id ASC;", vec![])
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r.get("user_id").and_then(Value::as_i64))
+                .collect(),
+            StoreBackend::Memory(mem) => mem.users.iter().map(|u| u.user_id).collect(),
+        }
+    }
+
     pub async fn total_requests_aggregate(&self) -> u64 {
         match &self.inner {
             StoreBackend::D1(d1) => d1

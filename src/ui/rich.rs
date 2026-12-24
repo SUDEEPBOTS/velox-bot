@@ -804,14 +804,85 @@ pub fn build_guest_card(ctx: EmojiCtx, cfg: &AppConfig, query: &str, health: &Ap
         fallback_html,
         buttons: vec![
             vec![
-                RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), Some(BtnStyle::Primary)),
-                RichButton::url(ctx, Some("DIAMOND"), "Plans", format!("{bot_url}?start=plans"), None),
+                RichButton::url(ctx, Some("PLAY"), "Open Home", format!("{bot_url}?start=home"), Some(BtnStyle::Primary)),
+                RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), Some(BtnStyle::Success)),
             ],
             vec![
+                RichButton::url(ctx, Some("DIAMOND"), "Plans", format!("{bot_url}?start=plans"), None),
                 RichButton::url(ctx, Some("BOX"), "Docs", format!("{bot_url}?start=docs"), None),
-                RichButton::url(ctx, Some("PING"), "Status", format!("{bot_url}?start=status"), None),
             ],
         ],
+        premium_used: ctx.premium,
+    }
+}
+
+/// Sleek AI response card for Ghost Mode & group mentions.
+pub fn build_ai_reply_card(
+    ctx: EmojiCtx,
+    cfg: &AppConfig,
+    answer: &str,
+) -> RichCard {
+    let bot_url = format!("https://t.me/{}", cfg.bot_username);
+    let safe = escape_html(answer).replace('\n', "<br/>");
+    let rich_html = format!(
+        "<h3>{sparkles} {name}</h3>\
+         <p>{safe}</p>",
+        sparkles = ctx.icon("SPARKLES"),
+        name = escape_html(&cfg.bot_name),
+    );
+    let fallback_html = format!(
+        "{sparkles} <b>{name}</b>\n\n{txt}",
+        sparkles = ctx.icon("SPARKLES"),
+        name = escape_html(&cfg.bot_name),
+        txt = escape_html(answer),
+    );
+    RichCard {
+        rich_html,
+        fallback_html,
+        buttons: vec![vec![
+            RichButton::url(ctx, Some("PLAY"), "Home", format!("{bot_url}?start=home"), Some(BtnStyle::Primary)),
+            RichButton::url(ctx, Some("KEY"), "Get API Key", format!("{bot_url}?start=key"), None),
+        ]],
+        premium_used: ctx.premium,
+    }
+}
+
+/// Summary card after Owner `/broadcast` or `/fbroadcast`.
+pub fn build_broadcast_summary_card(
+    ctx: EmojiCtx,
+    mode_label: &str,
+    sent: usize,
+    failed: usize,
+    total: usize,
+) -> RichCard {
+    let rich_html = format!(
+        "<h3>{meg} Broadcast Complete</h3>\
+         <table bordered compact>\
+           <tr><td>{gear} Mode</td><td>{mode_label}</td></tr>\
+           <tr><td>{check} Delivered</td><td>{sent}</td></tr>\
+           <tr><td>{warn} Failed / Blocked</td><td>{failed}</td></tr>\
+           <tr><td>{users} Total Users</td><td>{total}</td></tr>\
+         </table>",
+        meg = ctx.icon("MEGAPHONE"),
+        gear = ctx.icon("GEAR"),
+        check = ctx.icon("CHECK"),
+        warn = ctx.icon("WARN"),
+        users = ctx.icon("USERS"),
+    );
+    let fallback_html = format!(
+        "{meg} <b>Broadcast Complete</b>\nMode: {mode_label}\nDelivered: {sent}/{total} | Failed: {failed}",
+        meg = ctx.icon("MEGAPHONE"),
+    );
+    RichCard {
+        rich_html,
+        fallback_html,
+        buttons: vec![vec![RichButton::cb(
+            ctx,
+            Some("CROWN"),
+            "Admin Panel",
+            "panel:admin",
+            Some(BtnStyle::Primary),
+        )]],
         premium_used: ctx.premium,
     }
 }
@@ -914,6 +985,8 @@ pub fn build_admin_card(ctx: EmojiCtx, st: &AdminStats) -> RichCard {
          {recent_block}\
          <details><summary>{shield} Owner Commands</summary>\
          <ul>\
+           <li><code>/broadcast</code> — Copy broadcast (no forward tag)</li>\
+           <li><code>/broadcast fwd</code> / <code>/fbroadcast</code> — Forwarded broadcast</li>\
            <li><code>/genkey plan label</code> — Create standalone key</li>\
            <li><code>/setplan user_id plan days</code> — Upgrade user</li>\
            <li><code>/revokekey prefix</code> — Revoke by prefix</li>\
@@ -970,6 +1043,8 @@ pub fn build_help_card(ctx: EmojiCtx, is_owner: bool) -> RichCard {
             "<details><summary>{crown} Owner Tools</summary>\
              <ul>\
                <li><code>/admin</code> — Admin panel</li>\
+               <li><code>/broadcast</code> — Copy broadcast (no tag)</li>\
+               <li><code>/broadcast fwd</code> — Forwarded broadcast</li>\
                <li><code>/genkey plan label</code> — Mint API key</li>\
                <li><code>/setplan uid plan days</code> — Upgrade plan</li>\
                <li><code>/revokekey prefix</code> — Revoke key</li>\

@@ -1,14 +1,15 @@
 //! Command & callback router for Velox API Bot.
 
+use crate::ai::AiEngine;
 use crate::bot_api::{BotApi, BtnStyle, RichButton, RichCard, TgCallbackQuery, TgMessage};
 use crate::config::{find_plan, AppConfig};
 use crate::d1::{BotUserRecord, Store};
 use crate::health::{process_ram_mb, HealthProbe};
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
-    build_admin_card, build_docs_card, build_guest_card, build_help_card, build_key_card,
-    build_plan_card, build_plans_card, build_revoke_confirm_card, build_settings_card,
-    build_start_card, build_status_card,
+    build_admin_card, build_ai_reply_card, build_broadcast_summary_card, build_docs_card,
+    build_guest_card, build_help_card, build_key_card, build_plan_card, build_plans_card,
+    build_revoke_confirm_card, build_settings_card, build_start_card, build_status_card,
 };
 use std::sync::Arc;
 use tracing::info;
@@ -19,6 +20,7 @@ pub struct AppState {
     pub store: Store,
     pub health: HealthProbe,
     pub bot: BotApi,
+    pub ai: AiEngine,
 }
 
 fn is_owner(cfg: &AppConfig, user_id: i64) -> bool {
@@ -84,6 +86,21 @@ fn extract_bot_mention_query(text: &str, bot_username: &str) -> Option<String> {
     Some(combined)
 }
 
+fn is_shortcut_or_greeting(q: &str) -> bool {
+    let low = q.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "hi" | "hello" | "hey" | "hii" | "helo" | "start" | "home" | "key" | "api key"
+        )
+        || low.contains("doc")
+        || low.contains("plan")
+        || low.contains("price")
+        || low.contains("pricing")
+        || low.contains("status")
+        || low.contains("ping")
+}
+
 /// Handle Telegram Bot API 10.1+ Ghost Mode (`guest_message`) from any chat without being a member.
 pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
     let Some(qid) = msg.guest_query_id.clone() else {
@@ -94,11 +111,21 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
         .unwrap_or_else(|| text.trim().to_string());
     let tg_prem = msg.from.as_ref().is_some_and(|u| u.is_premium);
     let ctx = EmojiCtx::new(state.cfg.default_emoji_mode.should_use_premium(tg_prem));
+    info!("GUEST user={:?} q={:?}", msg.from.as_ref().map(|u| u.id), query);
+
+    if !is_shortcut_or_greeting(&query) && state.ai.enabled() {
+        if let Some((answer, provider)) = state.ai.ask(&query).await {
+            info!("GUEST AI replied via {provider}");
+            let card = build_ai_reply_card(ctx, &state.cfg, &answer);
+            state.bot.answer_guest_query(&qid, &state.cfg.bot_name, &card).await;
+            return;
+        }
+    }
+
     let h = state.health.fetch(false).await;
     let ram = process_ram_mb();
     let total_reqs = state.store.total_requests_aggregate().await;
     let card = build_guest_card(ctx, &state.cfg, &query, &h, ram, total_reqs);
-    info!("GUEST user={:?} q={:?}", msg.from.as_ref().map(|u| u.id), query);
     state.bot.answer_guest_query(&qid, &state.cfg.bot_name, &card).await;
 }
 
@@ -108,15 +135,24 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
         return;
     }
     let text = msg.text.unwrap_or_default();
+    let reply_to_message = msg.reply_to_message;
     let chat_id = msg.chat.id;
     let is_group = msg.chat.r#type == "group" || msg.chat.r#type == "supergroup";
     let uname = from.username.as_deref().unwrap_or("");
     let (user, ctx) = load_user_and_ctx(&state, from.id, uname, &from.first_name, from.is_premium).await;
 
     let Some((cmd, args)) = parse_command(&text) else {
-        // Respond to `@Apiveloxbot` mentions in groups (even plain hi / docs / bare username).
+        // Respond to `@Apiveloxbot` mentions in groups (AI or welcome/shortcut card).
         if is_group {
             if let Some(q) = extract_bot_mention_query(&text, &state.cfg.bot_username) {
+                if !is_shortcut_or_greeting(&q) && state.ai.enabled() {
+                    if let Some((answer, provider)) = state.ai.ask(&q).await {
+                        info!("GROUP AI replied via {provider}");
+                        let card = build_ai_reply_card(ctx, &state.cfg, &answer);
+                        state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                        return;
+                    }
+                }
                 let h = state.health.fetch(false).await;
                 let ram = process_ram_mb();
                 let total_reqs = state.store.total_requests_aggregate().await;
@@ -257,6 +293,69 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
             }
             let st = state.store.admin_stats().await;
             let card = build_admin_card(ctx, &st);
+            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+        }
+        "broadcast" | "fbroadcast" => {
+            if !is_owner(&state.cfg, from.id) {
+                return;
+            }
+            let arg_trim = args.trim();
+            let forwarded = cmd == "fbroadcast"
+                || arg_trim.eq_ignore_ascii_case("fwd")
+                || arg_trim.eq_ignore_ascii_case("forward");
+            let users = state.store.get_all_bot_user_ids().await;
+            if users.is_empty() {
+                let card = simple_card(ctx, "INFO", "Broadcast", "No bot users found yet.");
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                return;
+            }
+            if let Some(reply) = reply_to_message {
+                let mode_label = if forwarded {
+                    "Forwarded (with tag)"
+                } else {
+                    "Copy (no forward tag)"
+                };
+                let mut sent = 0usize;
+                let mut failed = 0usize;
+                for uid in &users {
+                    let ok = if forwarded {
+                        state.bot.forward_message(*uid, reply.chat.id, reply.message_id).await
+                    } else {
+                        state.bot.copy_message(*uid, reply.chat.id, reply.message_id).await
+                    };
+                    if ok {
+                        sent += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                }
+                let card = build_broadcast_summary_card(ctx, mode_label, sent, failed, users.len());
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                return;
+            }
+            if arg_trim.is_empty() || arg_trim.eq_ignore_ascii_case("fwd") || arg_trim.eq_ignore_ascii_case("forward") {
+                let card = simple_card(
+                    ctx,
+                    "MEGAPHONE",
+                    "Broadcast Usage",
+                    "Reply to any message with:<br/>• <code>/broadcast</code> — Send copy (no forward tag)<br/>• <code>/broadcast fwd</code> or <code>/fbroadcast</code> — Forward with tag<br/><br/>Or send text directly: <code>/broadcast Your message</code>",
+                );
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+                return;
+            }
+            let bcard = simple_card(ctx, "MEGAPHONE", &state.cfg.bot_name, &escape_html(arg_trim));
+            let mut sent = 0usize;
+            let mut failed = 0usize;
+            for uid in &users {
+                if state.bot.send_card(*uid, None, &bcard).await {
+                    sent += 1;
+                } else {
+                    failed += 1;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            }
+            let card = build_broadcast_summary_card(ctx, "Direct Text (no tag)", sent, failed, users.len());
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         "genkey" => {
