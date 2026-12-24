@@ -19,7 +19,7 @@ VERIFIED SDKs & FACTS ONLY:
 - Base URL (API endpoint only — NOT a web dashboard or signup site): https://velox.yukiapi.site
 - How to get a FREE API key or buy a plan: There is NO website signup! Users get their free API key directly in Telegram DM with **@Apiveloxai** (https://t.me/Apiveloxai?start=key) — just open DM, send `/start` or `/key`, and tap **Get API Key**. For upgrades/plans, use `/plans` in DM with @Apiveloxai (never tell users to visit a website to get a key!).
 - Auth header: `Authorization: Bearer <VELOX_API_KEY>` (env var: `VELOX_API_KEY`)
-- REST endpoints: `GET /api/search?q=...`, `GET /api/resolve`, `GET /api/stream/{id}`, `GET /api/me`, `GET /health`.
+- REST endpoints: `GET /api/search?q=...`, `GET /api/resolve`, `GET /api/stream/{id}`, `GET /api/quota`, `GET /health`.
 - Official JS/TS SDK (`npm install velox-client`, v0.1.0):
 ```js
 import { VeloxClient } from "velox-client";

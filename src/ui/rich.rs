@@ -721,7 +721,7 @@ pub fn build_guest_card(ctx: EmojiCtx, cfg: &AppConfig, query: &str, health: &Ap
              <ul>\
                <li>Base URL: <code>{base}</code></li>\
                <li>Auth: <code>Authorization: Bearer $VELOX_API_KEY</code></li>\
-               <li>Endpoints: <code>/api/search</code>, <code>/api/resolve</code>, <code>/api/stream</code>, <code>/api/me</code></li>\
+               <li>Endpoints: <code>/api/search</code>, <code>/api/resolve</code>, <code>/api/stream</code>, <code>/api/quota</code></li>\
              </ul>\
              <pre><code class=\"language-bash\">curl -H \"Authorization: Bearer $VELOX_API_KEY\" \"{base}/api/search?q=espresso\"</code></pre>",
             box_i = ctx.icon("BOX"),
