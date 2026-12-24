@@ -608,9 +608,10 @@ pub fn build_status_card(
         db = if d1_connected { "Connected" } else { "In-Memory" },
     );
     let fallback_html = format!(
-        "{ping} <b>Velox Edge Status</b>\nLatency: <code>{} ms</code>\nUptime: <code>{}</code>",
-        health.latency_ms,
-        format_uptime(health.uptime_sec),
+        "{ping} <b>Velox Edge Status</b>\nLatency: <code>{lat} ms</code>\nUptime: <code>{up}</code>",
+        ping = ctx.icon("PING"),
+        lat = health.latency_ms,
+        up = format_uptime(health.uptime_sec),
     );
     let buttons = vec![vec![
         RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:status", Some(BtnStyle::Success)),
@@ -638,8 +639,9 @@ pub fn build_settings_card(ctx: EmojiCtx, mode: EmojiMode) -> RichCard {
         shield = ctx.icon("SHIELD"),
     );
     let fallback_html = format!(
-        "{set} <b>Preferences</b>\nEmoji Display: <b>{}</b>",
-        mode.label()
+        "{set} <b>Preferences</b>\nEmoji Display: <b>{mode_lbl}</b>",
+        set = ctx.icon("SETTINGS"),
+        mode_lbl = mode.label(),
     );
     let buttons = vec![
         vec![RichButton::cb(
@@ -671,8 +673,9 @@ pub fn build_revoke_confirm_card(ctx: EmojiCtx, prefix: &str) -> RichCard {
         prefix = escape_html(prefix),
     );
     let fallback_html = format!(
-        "{warn} <b>Revoke API Key?</b>\n<code>{}</code> will stop working immediately.",
-        escape_html(prefix)
+        "{warn} <b>Revoke API Key?</b>\n<code>{prefix}</code> will stop working immediately.",
+        warn = ctx.icon("WARN"),
+        prefix = escape_html(prefix),
     );
     let buttons = vec![vec![
         RichButton::cb(
