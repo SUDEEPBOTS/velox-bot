@@ -65,6 +65,7 @@ pub struct AdminStats {
     pub total_requests: u64,
     pub total_bot_users: u64,
     pub d1_connected: bool,
+    pub maintenance: bool,
     pub recent_keys: Vec<ApiKeyRecord>,
 }
 
@@ -127,6 +128,7 @@ struct D1Client {
 struct MemStore {
     users: Arc<DashMap<i64, BotUserRecord>>,
     keys: Arc<DashMap<String, ApiKeyRecord>>,
+    config: Arc<DashMap<String, String>>,
     next_id: Arc<std::sync::atomic::AtomicI64>,
 }
 
@@ -273,6 +275,14 @@ impl Store {
         ] {
             let _ = d1.query(alter, vec![]).await;
         }
+        d1.query(
+            "CREATE TABLE IF NOT EXISTS bot_config (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL
+             );",
+            vec![],
+        )
+        .await?;
         Ok(())
     }
 
@@ -540,6 +550,46 @@ impl Store {
                 }
             }
         }
+    }
+
+    pub async fn get_maintenance(&self) -> bool {
+        match &self.inner {
+            StoreBackend::D1(d1) => d1
+                .query(
+                    "SELECT value FROM bot_config WHERE key = 'maintenance' LIMIT 1;",
+                    vec![],
+                )
+                .await
+                .ok()
+                .and_then(|rows| {
+                    rows.first()
+                        .and_then(|r| r.get("value").and_then(Value::as_str))
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                })
+                .unwrap_or(false),
+            StoreBackend::Memory(mem) => mem
+                .config
+                .get("maintenance")
+                .is_some_and(|v| v.as_str() == "1"),
+        }
+    }
+
+    pub async fn set_maintenance(&self, enabled: bool) -> Result<()> {
+        let val = if enabled { "1" } else { "0" };
+        match &self.inner {
+            StoreBackend::D1(d1) => {
+                d1.query(
+                    "INSERT INTO bot_config (key, value) VALUES ('maintenance', ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    vec![json!(val)],
+                )
+                .await?;
+            }
+            StoreBackend::Memory(mem) => {
+                mem.config.insert("maintenance".to_string(), val.to_string());
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_all_bot_user_ids(&self) -> Vec<i64> {
@@ -878,10 +928,12 @@ impl Store {
     }
 
     pub async fn admin_stats(&self) -> AdminStats {
+        let maint = self.get_maintenance().await;
         match &self.inner {
             StoreBackend::D1(d1) => {
                 let mut st = AdminStats {
                     d1_connected: true,
+                    maintenance: maint,
                     ..Default::default()
                 };
                 if let Ok(rows) = d1
@@ -947,6 +999,7 @@ impl Store {
                     total_requests: reqs,
                     total_bot_users: mem.users.len() as u64,
                     d1_connected: false,
+                    maintenance: maint,
                     recent_keys: recent,
                 }
             }

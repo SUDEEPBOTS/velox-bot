@@ -69,13 +69,15 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let ai = AiEngine::new(&cfg);
-    info!("AI engine enabled={}", ai.enabled());
+    let maint = store.get_maintenance().await;
+    info!("AI engine enabled={} maintenance={}", ai.enabled(), maint);
     let state = Arc::new(AppState {
         cfg,
         store,
         health,
         bot: bot.clone(),
         ai,
+        maintenance: Arc::new(std::sync::atomic::AtomicBool::new(maint)),
     });
 
     // Hourly background job sending monthly Free-plan renewal reminders (for users with renew_notify=ON).

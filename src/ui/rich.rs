@@ -998,14 +998,58 @@ fn format_inline_md(line: &str) -> String {
     out
 }
 
+/// Pick 2 relevant premium emoji keys from the verified 3-pack registry based on topic.
+fn pick_ai_emoji_pair(query: &str, answer: &str) -> (&'static str, &'static str) {
+    let hay = format!("{query} {answer}").to_ascii_lowercase();
+    if hay.contains("key") || hay.contains("auth") || hay.contains(".env") || hay.contains("bearer") {
+        ("KEY", "SHIELD")
+    } else if hay.contains("plan") || hay.contains("price") || hay.contains("quota") || hay.contains("rpm") {
+        ("DIAMOND", "STAR")
+    } else if hay.contains("npm") || hay.contains("node") || hay.contains("python") || hay.contains("py-calls") || hay.contains("fastvc") || hay.contains("rust") {
+        ("CPU", "BOLT")
+    } else if hay.contains("music") || hay.contains("audio") || hay.contains("stream") || hay.contains("track") || hay.contains("video") {
+        ("MUSIC", "HEADPHONES")
+    } else if hay.contains("status") || hay.contains("ping") || hay.contains("health") || hay.contains("uptime") {
+        ("PING", "CHECK")
+    } else if hay.contains("code") || hay.contains("sdk") || hay.contains("endpoint") || hay.contains("curl") {
+        ("BOX", "SPARKLES")
+    } else {
+        ("SPARKLES", "BOLT")
+    }
+}
+
+/// Sleek English maintenance-mode notice shown to non-owner users while the bot is being built.
+pub fn build_maintenance_card(ctx: EmojiCtx) -> RichCard {
+    let rich_html = format!(
+        "<h3>{warn} Under Maintenance</h3>\
+         <p>This bot is currently being built and updated, so it is not publicly accessible right now.</p>\
+         <footer>{shield} Access is temporarily restricted to the owner. Please check back soon.</footer>",
+        warn = ctx.icon("WARN"),
+        shield = ctx.icon("SHIELD"),
+    );
+    let fallback_html = format!(
+        "{warn} <b>Under Maintenance</b>\n\n\
+         This bot is currently being built and is not publicly accessible right now. Please check back soon.",
+        warn = ctx.icon("WARN"),
+    );
+    RichCard {
+        rich_html,
+        fallback_html,
+        buttons: Vec::new(),
+        premium_used: ctx.premium,
+    }
+}
+
 /// Sleek, uncluttered AI response card with native copyable code blocks,
-/// optional collapsible detail block for long answers, premium emoji accents,
+/// context-matched premium emojis, collapsible detail block for long answers,
 /// and NO repetitive buttons on every reply.
 pub fn build_ai_reply_card(
     ctx: EmojiCtx,
     cfg: &AppConfig,
+    query: &str,
     answer: &str,
 ) -> RichCard {
+    let (e1, e2) = pick_ai_emoji_pair(query, answer);
     let body_rich = ai_markdown_to_rich_html(answer);
     let body_wrapped = if answer.chars().count() > 900 {
         format!(
@@ -1016,14 +1060,14 @@ pub fn build_ai_reply_card(
         body_rich
     };
     let rich_html = format!(
-        "<h3>{sparkles} {name} {bolt}</h3>{body_wrapped}",
-        sparkles = ctx.icon("SPARKLES"),
-        bolt = ctx.icon("BOLT"),
+        "<h3>{ic1} {name} {ic2}</h3>{body_wrapped}",
+        ic1 = ctx.icon(e1),
+        ic2 = ctx.icon(e2),
         name = escape_html(&cfg.bot_name),
     );
     let fallback_html = format!(
-        "{sparkles} <b>{name}</b>\n\n{txt}",
-        sparkles = ctx.icon("SPARKLES"),
+        "{ic1} <b>{name}</b>\n\n{txt}",
+        ic1 = ctx.icon(e1),
         name = escape_html(&cfg.bot_name),
         txt = escape_html(answer),
     );
@@ -1150,6 +1194,11 @@ pub fn build_admin_card(ctx: EmojiCtx, st: &AdminStats) -> RichCard {
     } else {
         "In-Memory".to_string()
     };
+    let maint_badge = if st.maintenance {
+        format!("<mark>{} ON (Owner Only)</mark>", ctx.icon("WARN"))
+    } else {
+        "OFF (Public)".to_string()
+    };
     let recent_block = if st.recent_keys.is_empty() {
         "<p>No API keys found.</p>".to_string()
     } else {
@@ -1177,6 +1226,7 @@ pub fn build_admin_card(ctx: EmojiCtx, st: &AdminStats) -> RichCard {
         "<h3>{crown} Admin Panel</h3>\
          <p>{db_i} Database: {db_badge}</p>\
          <table bordered compact>\
+           <tr><td>{warn} Maintenance</td><td>{maint_badge}</td></tr>\
            <tr><td>{key} Total Keys</td><td>{tot}</td></tr>\
            <tr><td>{check} Active Keys</td><td>{act}</td></tr>\
            <tr><td>{trash} Revoked Keys</td><td>{rev}</td></tr>\
@@ -1186,6 +1236,7 @@ pub fn build_admin_card(ctx: EmojiCtx, st: &AdminStats) -> RichCard {
          {recent_block}\
          <details><summary>{shield} Owner Commands</summary>\
          <ul>\
+           <li><code>/maintenance on|off</code> — Toggle maintenance lock</li>\
            <li><code>/broadcast</code> — Copy broadcast (no forward tag)</li>\
            <li><code>/broadcast fwd</code> / <code>/fbroadcast</code> — Forwarded broadcast</li>\
            <li><code>/genkey plan label</code> — Create standalone key</li>\
@@ -1194,6 +1245,7 @@ pub fn build_admin_card(ctx: EmojiCtx, st: &AdminStats) -> RichCard {
          </ul></details>",
         crown = ctx.icon("CROWN"),
         db_i = ctx.icon("DB"),
+        warn = ctx.icon("WARN"),
         key = ctx.icon("KEY"),
         check = ctx.icon("CHECK"),
         trash = ctx.icon("TRASH"),
@@ -1218,15 +1270,29 @@ pub fn build_admin_card(ctx: EmojiCtx, st: &AdminStats) -> RichCard {
         vec![
             RichButton::cb(
                 ctx,
+                Some("WARN"),
+                if st.maintenance {
+                    "Maintenance: ON"
+                } else {
+                    "Maintenance: OFF"
+                },
+                "admin:maint:toggle",
+                if st.maintenance {
+                    Some(BtnStyle::Danger)
+                } else {
+                    None
+                },
+            ),
+            RichButton::cb(
+                ctx,
                 Some("PLUS"),
                 "Mint Pro Key",
                 "admin:mint:pro",
                 Some(BtnStyle::Primary),
             ),
-            RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:admin", Some(BtnStyle::Success)),
         ],
         vec![
-            RichButton::cb(ctx, Some("PING"), "Edge Status", "panel:status", None),
+            RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:admin", Some(BtnStyle::Success)),
             RichButton::cb(ctx, Some("BACK"), "Back", "panel:start", None),
         ],
     ];
@@ -1244,6 +1310,7 @@ pub fn build_help_card(ctx: EmojiCtx, is_owner: bool) -> RichCard {
             "<details><summary>{crown} Owner Tools</summary>\
              <ul>\
                <li><code>/admin</code> — Admin panel</li>\
+               <li><code>/maintenance on|off</code> — Toggle maintenance</li>\
                <li><code>/broadcast</code> — Copy broadcast (no tag)</li>\
                <li><code>/broadcast fwd</code> — Forwarded broadcast</li>\
                <li><code>/genkey plan label</code> — Mint API key</li>\

@@ -8,10 +8,11 @@ use crate::health::{process_ram_mb, HealthProbe};
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
     build_admin_card, build_ai_reply_card, build_broadcast_summary_card, build_docs_card,
-    build_guest_card, build_help_card, build_key_card, build_plan_card, build_plans_card,
-    build_revoke_confirm_card, build_settings_card, build_start_card, build_status_card,
-    build_thinking_card,
+    build_guest_card, build_help_card, build_key_card, build_maintenance_card, build_plan_card,
+    build_plans_card, build_revoke_confirm_card, build_settings_card, build_start_card,
+    build_status_card, build_thinking_card,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::info;
 
@@ -22,6 +23,7 @@ pub struct AppState {
     pub health: HealthProbe,
     pub bot: BotApi,
     pub ai: AiEngine,
+    pub maintenance: Arc<AtomicBool>,
 }
 
 fn is_owner(cfg: &AppConfig, user_id: i64) -> bool {
@@ -113,7 +115,13 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
     let query = extract_bot_mention_query(&text, &state.cfg.bot_username)
         .unwrap_or_else(|| text.trim().to_string());
     let tg_prem = msg.from.as_ref().is_some_and(|u| u.is_premium);
+    let uid = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
     let ctx = EmojiCtx::new(state.cfg.default_emoji_mode.should_use_premium(tg_prem));
+    if state.maintenance.load(Ordering::Relaxed) && !is_owner(&state.cfg, uid) {
+        let card = build_maintenance_card(ctx);
+        state.bot.answer_guest_query(&qid, &state.cfg.bot_name, &card).await;
+        return;
+    }
     info!("GUEST user={:?} q={:?}", msg.from.as_ref().map(|u| u.id), query);
 
     if !is_shortcut_or_greeting(&query) && state.ai.enabled() {
@@ -146,7 +154,7 @@ pub async fn handle_guest_message(state: Arc<AppState>, msg: TgMessage) {
 
         let final_card = if let Some((answer, provider)) = result {
             info!("GUEST AI replied via {provider} ({}ms)", t0.elapsed().as_millis());
-            build_ai_reply_card(ctx, &state.cfg, &answer)
+            build_ai_reply_card(ctx, &state.cfg, &query, &answer)
         } else {
             let h = state.health.fetch(false).await;
             build_guest_card(
@@ -183,6 +191,26 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
     let is_group = msg.chat.r#type == "group" || msg.chat.r#type == "supergroup";
     let uname = from.username.as_deref().unwrap_or("");
     let (user, ctx) = load_user_and_ctx(&state, from.id, uname, &from.first_name, from.is_premium).await;
+
+    if state.maintenance.load(Ordering::Relaxed) && !is_owner(&state.cfg, from.id) {
+        let card = build_maintenance_card(ctx);
+        if is_group {
+            let replied_to_bot = reply_to_message
+                .as_ref()
+                .and_then(|r| r.from.as_ref())
+                .and_then(|u| u.username.as_deref())
+                .is_some_and(|u| u.eq_ignore_ascii_case(&state.cfg.bot_username));
+            if parse_command(&text).is_some()
+                || extract_bot_mention_query(&text, &state.cfg.bot_username).is_some()
+                || replied_to_bot
+            {
+                state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+            }
+        } else {
+            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+        }
+        return;
+    }
 
     let Some((cmd, args)) = parse_command(&text) else {
         // Respond in groups when mentioned (`@Apiveloxbot ...`) OR when someone
@@ -224,7 +252,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
 
                     if let Some((answer, provider)) = result {
                         info!("GROUP AI replied via {provider} ({}ms)", t0.elapsed().as_millis());
-                        let card = build_ai_reply_card(ctx, &state.cfg, &answer);
+                        let card = build_ai_reply_card(ctx, &state.cfg, &q, &answer);
                         if let Some(mid) = maybe_mid {
                             state.bot.edit_card(chat_id, mid, &card).await;
                         } else {
@@ -388,6 +416,31 @@ pub async fn handle_message(state: Arc<AppState>, msg: TgMessage) {
             }
             let st = state.store.admin_stats().await;
             let card = build_admin_card(ctx, &st);
+            state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
+        }
+        "maintenance" | "maint" => {
+            if !is_owner(&state.cfg, from.id) {
+                return;
+            }
+            let cur = state.maintenance.load(Ordering::Relaxed);
+            let next = match args.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => true,
+                "off" | "0" | "false" | "disable" => false,
+                _ => !cur,
+            };
+            state.maintenance.store(next, Ordering::Relaxed);
+            let _ = state.store.set_maintenance(next).await;
+            let msg_html = if next {
+                "Maintenance mode is now <b>ON</b>. Only the owner can access the bot."
+            } else {
+                "Maintenance mode is now <b>OFF</b>. The bot is publicly accessible again."
+            };
+            let card = simple_card(
+                ctx,
+                if next { "WARN" } else { "VERIFIED" },
+                "Maintenance Mode",
+                msg_html,
+            );
             state.bot.send_card(chat_id, Some(msg.message_id), &card).await;
         }
         "broadcast" | "fbroadcast" => {
@@ -573,6 +626,16 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
     let chat_id = msg.chat.id;
     let mid = msg.message_id;
 
+    if state.maintenance.load(Ordering::Relaxed) && !is_owner(&state.cfg, from.id) {
+        state
+            .bot
+            .answer_callback(&cq.id, Some("Bot is under maintenance. Owner only."), true)
+            .await;
+        let card = build_maintenance_card(ctx);
+        state.bot.edit_card(chat_id, mid, &card).await;
+        return;
+    }
+
     match data.as_str() {
         "panel:start" => {
             state.bot.answer_callback(&cq.id, None, false).await;
@@ -702,6 +765,29 @@ pub async fn handle_callback(state: Arc<AppState>, cq: TgCallbackQuery) {
                 return;
             }
             state.bot.answer_callback(&cq.id, Some("Refreshed"), false).await;
+            let st = state.store.admin_stats().await;
+            let card = build_admin_card(ctx, &st);
+            state.bot.edit_card(chat_id, mid, &card).await;
+        }
+        "admin:maint:toggle" => {
+            if !is_owner(&state.cfg, from.id) {
+                state
+                    .bot
+                    .answer_callback(&cq.id, Some("Owner only."), true)
+                    .await;
+                return;
+            }
+            let next = !state.maintenance.load(Ordering::Relaxed);
+            state.maintenance.store(next, Ordering::Relaxed);
+            let _ = state.store.set_maintenance(next).await;
+            state
+                .bot
+                .answer_callback(
+                    &cq.id,
+                    Some(if next { "Maintenance ON" } else { "Maintenance OFF" }),
+                    false,
+                )
+                .await;
             let st = state.store.admin_stats().await;
             let card = build_admin_card(ctx, &st);
             state.bot.edit_card(chat_id, mid, &card).await;
